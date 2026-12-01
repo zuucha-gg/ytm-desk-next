@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "YTM Desk 歌单同步",
+  "version": "1.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAx+Yvlq2MAftsfyHYbTsEiCb9XKSQFPXAYyVGhdYIY1W2MPOXqfNYJQjQxjGxo52+LyePqNGkK/D/JGulBz15nUj5FU5+ZDMnWDhsgAGb0uwHcRpO2TOipM+QPL/QJKCGE9SOOnRMs/djdiBbkGP28ndkKqVFHyYyV1W22GTOVA8H2aMfnxUkC8bUebxHwWK1Tfg/2S7LrazSvkH4UQZg0eziwahtQXIMoTVDYqabLEmoay5Pz6kMsbvutqLzYSOiM1wQx0JQ5pitNQmk28MlLxNS0mX6JLl1snk/TwqI6ELpxJtSE0vvc+2E81/8T1zMj3T6ztUWsln+AClB1yQYVQIDAQAB",
+  "permissions": [
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "action": {
+    "default_popup": "popup.html"
+  }
+}

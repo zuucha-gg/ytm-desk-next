@@ -1,0 +1,1211 @@
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use std::{os::windows::process::CommandExt, path::PathBuf};
+use tauri::{AppHandle, Manager};
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, Serialize)]
+pub struct Song {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub(crate) detail: String,
+    #[serde(default)]
+    pub(crate) cover: String,
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+fn songs(response: &Value) -> Result<Vec<Song>, String> {
+    let sections = response.pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+        .and_then(Value::as_array).ok_or("音乐服务返回了无法识别的搜索结果。")?;
+    Ok(read_shelves(sections.iter().filter_map(|s| {
+        s.pointer("/musicShelfRenderer/contents")?.as_array()
+    })))
+}
+
+fn read_shelves<'a>(shelves: impl Iterator<Item = &'a Vec<Value>>) -> Vec<Song> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for items in shelves {
+        for item in items {
+            let row = &item["musicResponsiveListItemRenderer"];
+            let Some(id) = row
+                .pointer("/playlistItemData/videoId")
+                .and_then(Value::as_str)
+                .filter(|id| valid_id(id))
+            else {
+                continue;
+            };
+            let text = |column: usize| {
+                row["flexColumns"][column]
+                    .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| r["text"].as_str())
+                    .collect::<String>()
+            };
+            let title = text(0);
+            if !title.is_empty() && seen.insert(id) {
+                found.push(Song {
+                    id: id.to_owned(),
+                    title,
+                    detail: text(1),
+                    cover: row
+                        .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                        .and_then(Value::as_array)
+                        .and_then(|imgs| imgs.last())
+                        .and_then(|img| img["url"].as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                });
+            }
+        }
+    }
+    found
+}
+
+#[tauri::command]
+pub async fn search_music(query: String) -> Result<Vec<Song>, String> {
+    let query = query.trim().to_owned();
+    if query.is_empty() || query.chars().count() > 200 {
+        return Err("请输入 1 至 200 个字符".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build().into();
+        let result = agent.post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
+            .send_json(json!({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"1.20251119.01.00","hl":"en","gl":"US"}},"query":query,"params":"EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"}))
+            .map_err(|e| format!("搜索请求失败 · {e}"))?.body_mut().with_config().limit(4000000).read_json::<Value>().map_err(|e| format!("无法读取搜索结果 · {e}"))?;
+        songs(&result)
+    }).await.map_err(|e| e.to_string())?
+}
+
+type ResolvedTrack = Arc<Mutex<Option<(Instant, crate::audio_source::ResolvedStream)>>>;
+
+pub(crate) const AUDIO_CACHE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
+
+pub(crate) fn prune_audio_cache(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified = meta
+            .modified()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if path.extension().and_then(|e| e.to_str()) == Some("part") {
+            if modified.elapsed().is_ok_and(|age| age > Duration::from_secs(600)) {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        let len = meta.len();
+        total = total.saturating_add(len);
+        files.push((path, len, modified));
+    }
+    if total <= AUDIO_CACHE_LIMIT_BYTES {
+        return;
+    }
+    files.sort_by_key(|(_, _, modified)| *modified);
+    for (path, len, _) in files {
+        if total <= AUDIO_CACHE_LIMIT_BYTES {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+pub struct OnlineCache {
+    directory: PathBuf,
+    pending:
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
+    prefetching: std::sync::Mutex<()>,
+    resolved: Mutex<HashMap<String, ResolvedTrack>>,
+    player_agent: std::sync::RwLock<ureq::Agent>,
+    disk_links: std::sync::OnceLock<crate::audio_source::DiskLinks>,
+    use_mpv: AtomicBool,
+}
+
+impl OnlineCache {
+    pub fn new(app: &AppHandle) -> std::io::Result<Self> {
+        let directory = app
+            .path()
+            .app_local_data_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("ytm-desk-next"))
+            .join("audio-cache");
+        std::fs::create_dir_all(&directory)?;
+        let prune_dir = directory.clone();
+        std::thread::spawn(move || {
+            if let Ok(entries) = std::fs::read_dir(&prune_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("part") {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+            prune_audio_cache(&prune_dir);
+        });
+        Ok(Self {
+            directory,
+            pending: Default::default(),
+            prefetching: Default::default(),
+            resolved: Default::default(),
+            player_agent: std::sync::RwLock::new(crate::audio_source::agent()),
+            disk_links: std::sync::OnceLock::new(),
+            use_mpv: AtomicBool::default(),
+        })
+    }
+
+    pub(crate) fn refresh_agent(&self) {
+        if let Ok(mut guard) = self.player_agent.write() {
+            *guard = crate::audio_source::agent();
+        }
+        crate::audio_relay::refresh_agent();
+    }
+
+    pub(crate) fn audio_cache_bytes(&self) -> u64 {
+        let dir_bytes = std::fs::read_dir(&self.directory)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.metadata().ok())
+            .filter(|meta| meta.is_file())
+            .map(|meta| meta.len())
+            .sum::<u64>();
+        let disk_bytes = self.disk_links.get().map_or(0, |d| d.bytes());
+        dir_bytes + disk_bytes
+    }
+
+    pub(crate) fn clear_audio_cache(&self) {
+        if let Ok(mut entries) = self.resolved.lock() {
+            entries.clear();
+        }
+        if let Some(disk) = self.disk_links.get() {
+            disk.clear();
+        }
+        if let Ok(files) = std::fs::read_dir(&self.directory) {
+            for entry in files.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let _ = std::fs::remove_file(path);
+                } else if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(path);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn load_engine(&self, app: &AppHandle) {
+        if let Ok(path) = app.path().app_local_data_dir() {
+            let _ = self.disk_links.set(crate::audio_source::DiskLinks::open(
+                path.join("stream-cache.bin"),
+            ));
+        }
+        let enabled = engine_config(app)
+            .ok()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map_or_else(
+                || mpv_host(app).is_some(),
+                |choice| choice.trim() == "libmpv",
+            );
+        self.use_mpv.store(enabled, Ordering::Relaxed);
+    }
+}
+
+fn engine_config(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?
+        .join("audio-engine"))
+}
+
+pub(crate) fn mpv_host(app: &AppHandle) -> Option<PathBuf> {
+    let tools = audio_tools(app).ok()?;
+    let executable = tools.join("YtmMpv.exe");
+    (executable.is_file() && tools.join("libmpv-2.dll").is_file()).then_some(executable)
+}
+
+pub(crate) fn mpv_selected(app: &AppHandle) -> bool {
+    app.state::<OnlineCache>().use_mpv.load(Ordering::Relaxed)
+}
+
+pub(crate) fn preferred_mpv(app: &AppHandle) -> Option<PathBuf> {
+    mpv_selected(app).then(|| mpv_host(app)).flatten()
+}
+
+pub(crate) fn cached_disk_audio(app: &AppHandle, id: &str) -> Option<PathBuf> {
+    if !valid_id(id) {
+        return None;
+    }
+    if let Ok(off) = offline_path(app, id) {
+        for ext in ["m4a", "webm"] {
+            let p = off.with_extension(ext);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let cache = app.state::<OnlineCache>();
+    let dir = &cache.directory;
+    for ext in ["m4a", "webm"] {
+        let p = dir.join(format!("{id}.{ext}"));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub(crate) fn stream_cache_targets(
+    app: &AppHandle,
+    id: &str,
+    is_opus: bool,
+) -> Option<(PathBuf, PathBuf)> {
+    if !valid_id(id) {
+        return None;
+    }
+    let ext = if is_opus { "webm" } else { "m4a" };
+    let cache = app.state::<OnlineCache>();
+    let dir = &cache.directory;
+    let staging = dir.join(format!("{id}.{ext}.{}.part", uuid::Uuid::new_v4().simple()));
+    let target = dir.join(format!("{id}.{ext}"));
+    Some((staging, target))
+}
+
+pub(crate) fn open_online_session(
+    app: &AppHandle,
+    mpv: Option<&std::path::Path>,
+    helper: Option<&std::path::Path>,
+    id: &str,
+    stream: &crate::audio_source::ResolvedStream,
+    position: f64,
+    prepare: bool,
+) -> Result<crate::native_audio::Session, String> {
+    if stream.is_hls {
+        if let Some(executable) = mpv {
+            return crate::native_audio::Session::mpv_hls(executable, &stream.url, position, prepare);
+        }
+        return Err("当前音频引擎不支持直播流，请切换为 libmpv".into());
+    }
+    if let Some(executable) = mpv {
+        if position == 0.0
+            && let Some((staging, target)) = stream_cache_targets(app, id, stream.is_opus)
+        {
+            if let Ok(session) = crate::native_audio::Session::mpv_stream_cached(
+                executable,
+                &stream.url,
+                position,
+                prepare,
+                staging,
+                target,
+            ) {
+                return Ok(session);
+            }
+        }
+        if let Ok(session) =
+            crate::native_audio::Session::mpv_stream(executable, &stream.url, position, prepare)
+        {
+            return Ok(session);
+        }
+    }
+    if let Some(helper) = helper
+        && !prepare
+        && !stream.is_opus
+    {
+        return crate::native_audio::Session::stream(helper, &stream.url, position);
+    }
+    Err("无法启动流式播放".into())
+}
+
+pub(crate) fn prepare_next_audio(
+    app: &AppHandle,
+    path: &std::path::Path,
+    song_id: Option<&str>,
+) -> Option<crate::native_audio::Session> {
+    let executable = preferred_mpv(app)?;
+    if let Some(id) = song_id
+        && let Some(disk) = cached_disk_audio(app, id)
+    {
+        return crate::native_audio::Session::prepare_mpv(
+            &executable,
+            &disk.to_string_lossy(),
+            false,
+        )
+        .ok();
+    }
+    if path.is_file() {
+        return crate::native_audio::Session::prepare_mpv(
+            &executable,
+            &path.to_string_lossy(),
+            false,
+        )
+        .ok();
+    }
+    let song_id = song_id?;
+    let stream = resolved_audio(app, song_id)?;
+    let session = open_online_session(app, Some(&executable), None, song_id, &stream, 0.0, true).ok()?;
+    if !stream.is_hls {
+        remember_audio(app, song_id, &stream.url);
+    }
+    Some(session)
+}
+
+#[tauri::command]
+pub async fn audio_engine(app: AppHandle, engine: Option<String>) -> Result<Value, String> {
+    let cache = app.state::<OnlineCache>();
+    let available = mpv_host(&app).is_some();
+    if let Some(engine) = engine {
+        let enabled = match engine.as_str() {
+            "windows" => false,
+            "libmpv" if available => true,
+            _ => return Err("此播放引擎不可用。".into()),
+        };
+        let path = engine_config(&app)?;
+        let parent = path.parent().ok_or("找不到音频配置目录")?;
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        let mut temp =
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        use std::io::Write;
+        temp.write_all(engine.as_bytes())
+            .map_err(|error| error.to_string())?;
+        temp.persist(path).map_err(|error| error.to_string())?;
+        cache.use_mpv.store(enabled, Ordering::Relaxed);
+    }
+    Ok(
+        json!({"mpvAvailable": available, "engine": if available && cache.use_mpv.load(Ordering::Relaxed) {"libmpv"} else {"windows"}}),
+    )
+}
+
+pub(crate) fn audio_tools(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app
+        .path()
+        .resource_dir()
+        .map_err(|e| e.to_string())?
+        .join("tools"))
+}
+
+pub(crate) fn audio_host(app: &AppHandle) -> Option<PathBuf> {
+    let helper = audio_tools(app).ok()?.join("YtmAudio.exe");
+    helper.is_file().then_some(helper)
+}
+
+fn run_ytdlp_with_timeout(
+    mut command: std::process::Command,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    use std::io::Read;
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().ok()?;
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = out_pipe {
+            let _ = r.by_ref().take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = err_pipe {
+            let _ = r.by_ref().take(32 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return None;
+            }
+        }
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn resolve_url(tools: &std::path::Path, id: &str) -> Option<String> {
+    let mut command = std::process::Command::new(tools.join("yt-dlp.exe"));
+    command
+        .creation_flags(0x08000000)
+        .args([
+            "--ignore-config",
+            "--no-playlist",
+            "--no-warnings",
+            "--check-formats",
+            "--socket-timeout",
+            "4",
+            "--retries",
+            "0",
+            "--extractor-retries",
+            "0",
+            "--extractor-args",
+            "youtube:skip=hls,dash",
+            "--js-runtimes",
+        ])
+        .arg(format!("quickjs:{}", tools.join("qjs.exe").display()));
+    if let Some(proxy) = crate::settings_tools::current_proxy() {
+        command.args(["--proxy", &proxy]);
+    }
+    command
+        .args(["-f", "bestaudio[ext=m4a]/bestaudio", "--get-url", "--"])
+        .arg(format!("https://www.youtube.com/watch?v={id}"));
+    let output = run_ytdlp_with_timeout(command, Duration::from_secs(5))?;
+    if !output.status.success() || output.stdout.len() > 16_000 {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?.trim();
+    crate::audio_source::validated_url(text)?;
+    Some(text.to_owned())
+}
+
+pub(crate) fn resolved_audio(
+    app: &AppHandle,
+    id: &str,
+) -> Option<crate::audio_source::ResolvedStream> {
+    resolved_audio_inner(app, id, true)
+}
+
+fn resolved_audio_inner(
+    app: &AppHandle,
+    id: &str,
+    allow_slow: bool,
+) -> Option<crate::audio_source::ResolvedStream> {
+    let cache = app.state::<OnlineCache>();
+    let track = {
+        let mut entries = cache.resolved.lock().ok()?;
+        if entries.len() >= 512 {
+            entries.retain(|_, track| {
+                Arc::strong_count(track) > 1
+                    || track.try_lock().is_ok_and(|entry| {
+                        entry
+                            .as_ref()
+                            .is_some_and(|(until, _)| *until > Instant::now())
+                    })
+            });
+        }
+        Arc::clone(entries.entry(id.to_owned()).or_default())
+    };
+    let mut previous = track.lock().ok()?;
+    if let Some((_, stream)) = previous
+        .as_ref()
+        .filter(|(until, _)| *until > Instant::now())
+    {
+        return Some(stream.clone());
+    }
+    let agent = cache
+        .player_agent
+        .read()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_else(crate::audio_source::agent);
+    let mpv_active = preferred_mpv(app).is_some();
+    let tools = audio_tools(app).ok();
+    let stream = cache
+        .disk_links
+        .get()
+        .and_then(|disk| disk.get(&agent, id))
+        .map(|url| crate::audio_source::ResolvedStream {
+            is_opus: url.contains("mime=audio%2Fwebm") || url.contains("mime=audio/webm"),
+            is_hls: false,
+            url,
+        })
+        .or_else(|| {
+            crate::audio_source::direct_audio_stream(
+                app,
+                tools.as_deref(),
+                &agent,
+                id,
+                mpv_active,
+                mpv_active,
+                allow_slow,
+            )
+        })
+        .or_else(|| {
+            if allow_slow {
+                resolve_url(tools.as_deref()?, id).map(|url| crate::audio_source::ResolvedStream {
+                    url,
+                    is_hls: false,
+                    is_opus: false,
+                })
+            } else {
+                None
+            }
+        })?;
+    if !stream.is_hls {
+        if let Some(lifetime) = crate::audio_source::lifetime(&stream.url) {
+            *previous = Some((Instant::now() + lifetime, stream.clone()));
+        }
+    }
+
+    Some(stream)
+}
+
+pub(crate) fn clear_resolved_audio(app: &AppHandle, id: &str) {
+    let cache = app.state::<OnlineCache>();
+    if let Ok(mut entries) = cache.resolved.lock() {
+        entries.remove(id);
+    }
+    if let Some(disk) = cache.disk_links.get() {
+        disk.remove(id);
+    }
+}
+
+pub(crate) fn remember_audio(app: &AppHandle, id: &str, url: &str) {
+    if let Some(cache) = app.state::<OnlineCache>().disk_links.get() {
+        cache.save(id, url);
+    }
+}
+
+pub(crate) fn download_for_playback(
+    app: &AppHandle,
+    id: &str,
+    stream: Option<&str>,
+) -> Result<PathBuf, String> {
+    prepare_song(&app.state::<OnlineCache>(), audio_tools(app)?, id, stream)
+}
+
+#[tauri::command]
+pub async fn prefetch_online_song(app: AppHandle, id: String) -> Result<(), String> {
+    if !valid_id(&id) {
+        return Err("无效的歌曲编号".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let cache = app.state::<OnlineCache>();
+        let Ok(_slot) = cache.prefetching.try_lock() else {
+            return Ok(());
+        };
+        if (audio_host(&app).is_some() || preferred_mpv(&app).is_some())
+            && cached_disk_audio(&app, &id).is_none()
+        {
+            let _ = resolved_audio_inner(&app, &id, false);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub(crate) fn prefetch_track_url_async(app: &AppHandle, id: String) {
+    if !valid_id(&id) || cached_disk_audio(app, &id).is_some() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = resolved_audio_inner(&app, &id, false);
+    });
+}
+
+fn prepare_song(
+    cache: &OnlineCache,
+    tools: PathBuf,
+    id: &str,
+    stream: Option<&str>,
+) -> Result<PathBuf, String> {
+    let track = cache
+        .pending
+        .lock()
+        .map_err(|_| "音频缓存不可用")?
+        .entry(id.to_owned())
+        .or_default()
+        .clone();
+    let _guard = track.lock().map_err(|_| "音频缓存不可用")?;
+    let path = cache.directory.join(format!("{id}.m4a"));
+    if path.is_file() {
+        return Ok(path);
+    }
+    if stream.is_some_and(|url| save_resolved_audio(url, &path).is_some()) {
+        prune_audio_cache(&cache.directory);
+        return Ok(path);
+    }
+    let attempt = |retry| {
+        // A refreshed URL must never resume bytes from the rejected transfer.
+        let staging = tempfile::tempdir_in(&cache.directory).map_err(|e| e.to_string())?;
+        let mut command = std::process::Command::new(tools.join("yt-dlp.exe"));
+        command
+            .creation_flags(0x08000000)
+            .current_dir(staging.path())
+            .args([
+                "--ignore-config",
+                "--no-playlist",
+                "--no-progress",
+                "--no-warnings",
+                "--socket-timeout",
+                "12",
+                "--retries",
+                "2",
+                "--js-runtimes",
+            ])
+            .arg(format!("quickjs:{}", tools.join("qjs.exe").display()));
+        if retry {
+            command.arg("--check-formats");
+        }
+        if let Some(proxy) = crate::settings_tools::current_proxy() {
+            command.args(["--proxy", &proxy]);
+        }
+        command
+            .args(["-f", "bestaudio[ext=m4a]", "-o", "audio.m4a", "--"])
+            .arg(format!("https://www.youtube.com/watch?v={id}"));
+        let result = run_ytdlp_with_timeout(command, Duration::from_secs(35))
+            .ok_or_else(|| "音频获取超时，请检查网络后重试".to_owned())?;
+        if !result.status.success() {
+            return Err(String::from_utf8_lossy(&result.stderr).into_owned());
+        }
+        let file = staging.path().join("audio.m4a");
+        if !file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return Err("没有收到音频数据".into());
+        }
+        std::fs::rename(file, &path).map_err(|e| e.to_string())
+    };
+    let downloaded = refresh_media_link(attempt);
+    if let Err(detail) = downloaded {
+        let last = detail
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .next_back()
+            .unwrap_or("请稍后重试");
+        return Err(format!(
+            "无法加载音频 · {}",
+            last.chars().take(240).collect::<String>()
+        ));
+    }
+    Ok(path)
+}
+
+fn save_resolved_audio(url: &str, path: &std::path::Path) -> Option<()> {
+    let mut builder = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(3)))
+        .timeout_recv_response(Some(Duration::from_secs(4)))
+        .timeout_recv_body(Some(Duration::from_secs(20)));
+    if let Some(proxy_url) = crate::settings_tools::current_proxy() {
+        if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
+            builder = builder.proxy(Some(proxy));
+        }
+    }
+    let agent: ureq::Agent = builder.build().into();
+    let mut response = agent.get(url).header("Range", "bytes=0-").call().ok()?;
+    let mime = response.headers().get("content-type")?.to_str().ok()?;
+    if !matches!(response.status().as_u16(), 200 | 206) || mime.split(';').next()? != "audio/mp4" {
+        return None;
+    }
+    let length: u64 = response
+        .headers()
+        .get("content-length")?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()?;
+    if !(12..=64 * 1024 * 1024).contains(&length) {
+        return None;
+    }
+    if response.status() == 206 {
+        let expected = format!("bytes 0-{}/{length}", length - 1);
+        if response.headers().get("content-range")?.to_str().ok()? != expected {
+            return None;
+        }
+    }
+    use std::io::{Read, Write};
+    let mut input = response.body_mut().as_reader();
+    let mut header = [0; 12];
+    input.read_exact(&mut header).ok()?;
+    if &header[4..8] != b"ftyp" {
+        return None;
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent()?).ok()?;
+    temp.write_all(&header).ok()?;
+    if std::io::copy(&mut input.take(length - 12 + 1), &mut temp).ok()? != length - 12 {
+        return None;
+    }
+    temp.persist(path).ok()?;
+    Some(())
+}
+
+fn refresh_media_link(mut attempt: impl FnMut(bool) -> Result<(), String>) -> Result<(), String> {
+    match attempt(false) {
+        Err(first) if first.lines().any(|line| line.contains("unable to download video data") && line.contains("HTTP Error 403")) => {
+            attempt(true).map_err(|second| {
+                if second.contains("HTTP Error 403") || second.contains("Requested format is not available") {
+                    "音频地址已刷新，服务仍未提供可用的 M4A 音频（首次请求返回 403）。请稍后重新播放。".into()
+                } else {second}
+            })
+        }
+        other => other,
+    }
+}
+
+fn offline_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+    Ok(app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("offline")
+        .join(format!("{id}.m4a")))
+}
+
+pub(crate) fn ensure_song_file_for_karaoke(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+    if !valid_id(id) {
+        return Err("无效的歌曲 ID".into());
+    }
+    if let Ok(off) = offline_path(app, id) {
+        for ext in ["m4a", "webm", "mp3", "flac", "opus"] {
+            let p = off.with_extension(ext);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+    }
+    if let Some(cached) = cached_disk_audio(app, id) {
+        return Ok(cached);
+    }
+    let cache = app.state::<OnlineCache>();
+    let stream_url = resolved_audio(app, id)
+        .filter(|s| !s.is_hls && !s.is_opus)
+        .map(|s| s.url);
+    prepare_song(&cache, audio_tools(app)?, id, stream_url.as_deref())
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineSongMeta {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub artwork: String,
+    #[serde(default)]
+    pub saved_at: u64,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub has_lrc: bool,
+}
+
+#[tauri::command]
+pub async fn save_offline_song(
+    app: AppHandle,
+    id: String,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    artwork: Option<String>,
+    lrc: Option<String>,
+) -> Result<(), String> {
+    if !valid_id(&id) {
+        return Err("无效的歌曲".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let cache = app.state::<OnlineCache>();
+        let offline = offline_path(&app, &id)?;
+        let dir = offline.parent().ok_or("离线目录不可用")?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let existing_audio = ["m4a", "webm", "opus", "mp3"]
+            .into_iter()
+            .map(|e| offline.with_extension(e))
+            .find(|p| p.is_file());
+        let final_audio = if let Some(existing) = existing_audio {
+            existing
+        } else {
+            let source = if let Some(cached) = cached_disk_audio(&app, &id) {
+                cached
+            } else {
+                let stream_url = resolved_audio(&app, &id)
+                    .filter(|s| !s.is_hls && !s.is_opus)
+                    .map(|s| s.url);
+                prepare_song(&cache, audio_tools(&app)?, &id, stream_url.as_deref())?
+            };
+            let ext = source
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("m4a");
+            let target = offline.with_extension(ext);
+            let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+            std::io::copy(
+                &mut std::fs::File::open(source).map_err(|e| e.to_string())?,
+                &mut temp,
+            )
+            .map_err(|e| e.to_string())?;
+            match temp.persist_noclobber(&target) {
+                Ok(_) => target,
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => target,
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        if let Some(lrc_text) = lrc.filter(|s| !s.trim().is_empty()) {
+            let _ = std::fs::write(offline.with_extension("lrc"), lrc_text);
+        }
+        let has_lrc = offline.with_extension("lrc").is_file();
+        let bytes = std::fs::metadata(&final_audio).map(|m| m.len()).unwrap_or(0);
+        if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let meta = OfflineSongMeta {
+                id: id.clone(),
+                title: t,
+                artist: artist.unwrap_or_default(),
+                album: album.unwrap_or_default(),
+                artwork: artwork.unwrap_or_default(),
+                saved_at: now,
+                bytes,
+                has_lrc,
+            };
+            if let Ok(json) = serde_json::to_string_pretty(&meta) {
+                let _ = std::fs::write(offline.with_extension("json"), json);
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn list_offline_songs(app: AppHandle) -> Result<Vec<OfflineSongMeta>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = app
+            .path()
+            .app_local_data_dir()
+            .map_err(|e| e.to_string())?
+            .join("offline");
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut by_id: std::collections::HashMap<String, OfflineSongMeta> =
+            std::collections::HashMap::new();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                if !matches!(ext, "m4a" | "webm" | "opus" | "mp3") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !valid_id(stem) {
+                    continue;
+                }
+                let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let has_lrc = path.with_extension("lrc").is_file();
+                let meta_path = path.with_extension("json");
+                let meta = std::fs::read_to_string(&meta_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<OfflineSongMeta>(&s).ok())
+                    .map(|mut m| {
+                        m.bytes = bytes;
+                        m.has_lrc = has_lrc;
+                        m
+                    })
+                    .unwrap_or_else(|| OfflineSongMeta {
+                        id: stem.to_string(),
+                        title: stem.to_string(),
+                        artist: String::new(),
+                        album: String::new(),
+                        artwork: String::new(),
+                        saved_at: 0,
+                        bytes,
+                        has_lrc,
+                    });
+                by_id.insert(stem.to_string(), meta);
+            }
+        }
+        let mut rows: Vec<OfflineSongMeta> = by_id.into_values().collect();
+        rows.sort_by(|a, b| b.saved_at.cmp(&a.saved_at));
+        Ok(rows)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn remove_offline_song(app: AppHandle, id: String) -> Result<(), String> {
+    if !valid_id(&id) {
+        return Err("无效的歌曲 ID".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let base = offline_path(&app, &id)?;
+        for ext in ["m4a", "webm", "opus", "mp3", "json", "lrc", "jpg"] {
+            let p = base.with_extension(ext);
+            if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn play_online_song(
+    app: AppHandle,
+    song: Song,
+    playback: tauri::State<'_, crate::playback::Playback>,
+) -> Result<crate::playback::Snapshot, String> {
+    play_song(app, song, playback.inner().clone()).await
+}
+
+fn check_song(song: &Song) -> Result<(), String> {
+    if valid_id(&song.id) && !song.title.trim().is_empty() {
+        Ok(())
+    } else {
+        Err("无效的歌曲".into())
+    }
+}
+
+pub(crate) fn queue_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+    let offline = offline_path(app, id)?;
+    for ext in ["m4a", "webm", "opus", "mp3"] {
+        let p = offline.with_extension(ext);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    Ok(app
+        .state::<OnlineCache>()
+        .directory
+        .join(format!("{id}.m4a")))
+}
+
+fn prepare_playback(
+    app: &AppHandle,
+    id: &str,
+    path: &std::path::Path,
+    reuse_resident_mpv: bool,
+) -> Result<Option<crate::native_audio::Session>, String> {
+    if path.is_file() || cached_disk_audio(app, id).is_some() {
+        return Ok(None);
+    }
+    let helper = audio_host(app);
+    let mpv = preferred_mpv(app);
+    let stream = (helper.is_some() || mpv.is_some())
+        .then(|| resolved_audio(app, id))
+        .flatten();
+    if let Some(resolved) = &stream {
+        if reuse_resident_mpv && mpv.is_some() {
+            // Stream URL is now hot in OnlineCache.resolved; let playback::open_track
+            // hot-swap inside the resident YtmMpv.exe with zero process spawn!
+            return Ok(None);
+        }
+        if let Ok(session) =
+            open_online_session(app, mpv.as_deref(), helper.as_deref(), id, resolved, 0.0, false)
+        {
+            if !resolved.is_hls {
+                remember_audio(app, id, &resolved.url);
+            }
+            return Ok(Some(session));
+        }
+        clear_resolved_audio(app, id);
+    }
+    let direct_url = stream
+        .as_ref()
+        .filter(|s| !s.is_hls && !s.is_opus)
+        .map(|s| s.url.as_str());
+    download_for_playback(app, id, direct_url)?;
+    Ok(None)
+}
+
+#[tauri::command]
+pub(crate) fn prepare_radio_song(
+    seed: String,
+    song: Option<Song>,
+    playback: tauri::State<'_, crate::playback::Playback>,
+) -> Result<(), String> {
+    if !valid_id(&seed) {
+        return Err("无效的歌曲编号".into());
+    }
+    if let Some(song) = &song {
+        check_song(song)?;
+    }
+    playback.post(crate::playback::Command::RadioCandidate(seed, song));
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn queue_collection(
+    app: AppHandle,
+    songs: Vec<Song>,
+    mode: crate::playback::QueueMode,
+    index: Option<usize>,
+    shuffle: Option<bool>,
+    playback: tauri::State<'_, crate::playback::Playback>,
+) -> Result<crate::playback::Snapshot, String> {
+    if songs.is_empty() {
+        return Err("队列需要至少 1 首有效歌曲".into());
+    }
+    let requested_start = index.unwrap_or_default().min(songs.len().saturating_sub(1));
+    let mut filtered = Vec::with_capacity(songs.len().min(2000));
+    let mut start = 0usize;
+    let mut start_set = false;
+    for (i, mut song) in songs.into_iter().enumerate() {
+        if filtered.len() >= 2000 {
+            break;
+        }
+        if !valid_id(&song.id) {
+            continue;
+        }
+        if song.title.trim().is_empty() {
+            song.title = song.id.clone();
+        }
+        if i == requested_start || (!start_set && i > requested_start) {
+            start = filtered.len();
+            start_set = true;
+        }
+        filtered.push(song);
+    }
+    if filtered.is_empty() {
+        return Err("没有可加入队列的有效歌曲".into());
+    }
+    let player = playback.inner().clone();
+    let (entries, session) = tauri::async_runtime::spawn_blocking(move || {
+        let entries: Vec<_> = filtered
+            .into_iter()
+            .map(|song| Ok((queue_path(&app, &song.id)?, song)))
+            .collect::<Result<_, String>>()?;
+        let session = if matches!(mode, crate::playback::QueueMode::Play) {
+            let (path, song) = &entries[start];
+            if let Some(prepared) = player.claim_prepared(path) {
+                Some(prepared)
+            } else {
+                prepare_playback(&app, &song.id, path, player.has_resident_mpv())?
+            }
+        } else {
+            None
+        };
+        Ok::<_, String>((entries, session))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    playback
+        .request(crate::playback::Command::QueueOnline(
+            entries,
+            mode,
+            start,
+            shuffle.unwrap_or_default(),
+            session,
+        ))
+        .await
+}
+
+pub(crate) async fn play_song(
+    app: AppHandle,
+    mut song: Song,
+    playback: crate::playback::Playback,
+) -> Result<crate::playback::Snapshot, String> {
+    check_song(&song)?;
+    if song.title.trim().is_empty() || song.title.trim() == song.id {
+        let looked = crate::phone::lookup_song(song.id.clone()).await;
+        if !looked.title.is_empty() {
+            song.title = looked.title;
+        }
+        if song.detail.trim().is_empty() && !looked.detail.is_empty() {
+            song.detail = looked.detail;
+        }
+    }
+    let id = song.id.clone();
+    let player = playback.clone();
+    let (path, session) = tauri::async_runtime::spawn_blocking(move || {
+        let path = queue_path(&app, &id)?;
+        let session = if let Some(prepared) = player.claim_prepared(&path) {
+            Some(prepared)
+        } else {
+            prepare_playback(&app, &id, &path, player.has_resident_mpv())?
+        };
+        Ok::<_, String>((path, session))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    playback
+        .request(crate::playback::Command::PlayOnline(path, song, session))
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refreshes_only_after_a_media_403() {
+        let mut attempts = Vec::new();
+        let result = refresh_media_link(|retry| {
+            attempts.push(retry);
+            if retry {
+                Ok(())
+            } else {
+                Err("ERROR: unable to download video data: HTTP Error 403: Forbidden".into())
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(attempts, [false, true]);
+        assert!(
+            refresh_media_link(|retry| {
+                assert!(!retry);
+                Err("Private video".into())
+            })
+            .is_err()
+        );
+        let msg =
+            refresh_media_link(|_| Err("unable to download video data: HTTP Error 403".into()))
+                .unwrap_err();
+        assert!(msg.contains("403"));
+    }
+    #[test]
+    fn rejects_invalid_ids_and_non_catalog_responses() {
+        assert!(valid_id("wR5qHgv-Of4"));
+        assert!(!valid_id("invalid?id!"));
+        assert!(songs(&json!({"error": 400})).is_err());
+    }
+}

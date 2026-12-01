@@ -1,0 +1,12 @@
+libmpv 0.42.0 (official Windows x64 LGPL build)
+Copyright of the mpv and FFmpeg contributors.
+YTM Desk Next dynamically loads tools/libmpv-2.dll. The DLL may be replaced with a compatible build.
+
+Original release and source: https://github.com/mpv-player/mpv/releases/tag/v0.42.0
+Source (mpv): https://github.com/mpv-player/mpv/tree/v0.42.0
+Source (FFmpeg): https://ffmpeg.org/download.html
+Upstream Windows build information: https://github.com/mpv-player/mpv/blob/v0.42.0/DOCS/compile-windows.md
+
+Asset: libmpv-v0.42.0-x86_64-w64-mingw32-lgpl.zip
+Asset SHA-256: 8e5f77430efc53ef175804ba6618527e3af0448a0dcabf04d3cc72659d1a6fce
+License file: tools/libmpv-LICENSE.LGPL.txt

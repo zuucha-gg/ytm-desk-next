@@ -1,0 +1,20 @@
+{
+  "bundle": {
+    "resources": [
+      "tools/*.exe",
+      "tools/*.txt",
+      "tools/_internal/**/*",
+      "browser-sync/*",
+      "connect/*"
+    ],
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
+      "nsis": {
+        "compression": "lzma",
+        "installMode": "currentUser",
+        "installerHooks": "../platform/windows/Compact-Installer.nsh",
+        "languages": ["English", "SimpChinese", "TradChinese"]
+      }
+    }
+  }
+}

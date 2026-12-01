@@ -1,0 +1,64 @@
+[package]
+name = "ytm-desk-next"
+version = "1.1.0"
+description = "YTM Desk Windows rewrite"
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "ytm_desk_next_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tiny_http = "0.12"
+fastrand = "2"
+base64 = "0.21"
+sha2 = "0.10"
+md5 = "0.8"
+uuid = { version = "1", features = ["v4"] }
+url = "2"
+open = "5"
+keyring = { version = "3", features = ["windows-native"] }
+tempfile = "3"
+tauri = { version = "2", features = ["tray-icon", "image-png", "custom-protocol"] }
+tauri-plugin-dialog = "2"
+rodio = { version = "0.21.1", default-features = false, features = ["playback", "symphonia-all"] }
+symphonia = { version = "0.5.5", default-features = false }
+serde = { version = "1", features = ["derive"] }
+discord-rich-presence = "=1.1.0"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
+winreg = "0.56"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+libloading = "0.8"
+rustfft = "6"
+webview2-com = "0.39"
+windows-core = "0.62"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 8
+lto = "thin"
+opt-level = 3
+panic = "abort"
+strip = true
+
+[dependencies.ureq]
+version = "3"
+features = ["json"]
+
+[dependencies.serde_json]
+version = "1"
+
+

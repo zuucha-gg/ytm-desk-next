@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>YTM Desk · 当前歌曲悬浮窗</title>
+  <style>
+    :root {
+      --sp-accent: #1ed760;
+      --widget-bg-alpha: 0.92;
+      --widget-accent: #1ed760;
+      --widget-ink: #f5f5f7;
+      --widget-scale: 1;
+    }
+    * { box-sizing: border-box; user-select: none; }
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent !important;
+      color: var(--widget-ink);
+      font-family: "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif;
+      font-size: 13px;
+    }
+    body { padding: 4px; }
+    #card {
+      width: 100%;
+      overflow: hidden;
+      border-radius: 13px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(20, 21, 24, var(--widget-bg-alpha));
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+      display: flex;
+      flex-direction: column;
+    }
+    body.editing #card {
+      cursor: move;
+    }
+    .track {
+      position: relative;
+      display: flex;
+      align-items: center;
+      gap: calc(12px * var(--widget-scale));
+      height: calc(78px * var(--widget-scale));
+      padding: calc(10px * var(--widget-scale)) calc(12px * var(--widget-scale));
+    }
+    #cover {
+      flex: none;
+      width: calc(56px * var(--widget-scale));
+      height: calc(56px * var(--widget-scale));
+      border-radius: 8px;
+      object-fit: cover;
+      background: rgba(255, 255, 255, 0.08);
+    }
+    #cover[hidden] { display: none; }
+    .text {
+      min-width: 0;
+      flex: 1;
+    }
+    .text > * {
+      display: block;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    #title {
+      font-size: calc(15px * var(--widget-scale));
+      font-weight: 700;
+      color: var(--widget-ink);
+    }
+    #artist {
+      font-size: calc(12.5px * var(--widget-scale));
+      color: color-mix(in srgb, var(--widget-ink) 68%, transparent);
+      margin-top: calc(4px * var(--widget-scale));
+    }
+    #status {
+      color: var(--sp-accent);
+      font-size: calc(16px * var(--widget-scale));
+      font-weight: 700;
+      flex: none;
+    }
+    .meta-right {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      justify-content: center;
+      gap: calc(3px * var(--widget-scale));
+      flex: none;
+    }
+    #time {
+      font-size: calc(11px * var(--widget-scale));
+      color: color-mix(in srgb, var(--widget-ink) 74%, transparent);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      line-height: 1.1;
+    }
+    #prog-track {
+      width: 100%;
+      height: 3px;
+      background: rgba(255, 255, 255, 0.1);
+    }
+    #prog-track[hidden] { display: none; }
+    #prog-fill {
+      width: 0%;
+      height: 100%;
+      background: var(--sp-accent);
+      transition: width 0.25s linear;
+    }
+
+    #tools {
+      padding: 7px 10px 8px;
+      border-top: 1px solid rgba(255, 255, 255, 0.1);
+      background: rgba(24, 25, 28, 0.98);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      cursor: default;
+    }
+    #tools[hidden] { display: none; }
+
+    .ctrl-block {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .ctrl-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #d1d5db;
+      font-weight: 600;
+    }
+    .ctrl-head output {
+      color: #b8bcc4;
+      font-variant-numeric: tabular-nums;
+      font-weight: 600;
+    }
+    .ctrl-inline {
+      display: grid;
+      grid-template-columns: 76px minmax(0, 1fr) 40px;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: #d1d5db;
+      font-weight: 600;
+    }
+    .ctrl-inline output {
+      text-align: right;
+      color: var(--sp-accent);
+      font-variant-numeric: tabular-nums;
+    }
+    .step-row {
+      display: grid;
+      grid-template-columns: 28px minmax(0, 1fr) 28px;
+      gap: 8px;
+      align-items: center;
+    }
+
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 6px;
+      margin: 4px 0;
+      border-radius: 999px;
+      background: linear-gradient(
+        to right,
+        var(--sp-accent) 0%,
+        var(--sp-accent) var(--pct, 50%),
+        rgba(255, 255, 255, 0.2) var(--pct, 50%),
+        rgba(255, 255, 255, 0.2) 100%
+      );
+      outline: none;
+      cursor: pointer;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: var(--sp-accent);
+      border: 2px solid #0d1b12;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.6);
+      cursor: pointer;
+    }
+
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 2px;
+    }
+    .chk {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      font-size: 12px;
+      color: #f3f4f6;
+      font-weight: 600;
+    }
+    .chk input[type="checkbox"] {
+      width: 15px;
+      height: 15px;
+      margin: 0;
+      accent-color: var(--sp-accent);
+      cursor: pointer;
+    }
+    .swatches {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin-right: auto;
+    }
+    .swatch {
+      width: 14px;
+      height: 14px;
+      padding: 0;
+      border-radius: 50%;
+      border: 1.5px solid rgba(255, 255, 255, 0.4);
+      cursor: pointer;
+    }
+    .swatch.active {
+      border-color: var(--sp-accent);
+      box-shadow: 0 0 0 2px rgba(30, 215, 96, 0.35);
+    }
+    #color-pick {
+      width: 18px;
+      height: 18px;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      cursor: pointer;
+    }
+    button.btn {
+      color: #f3f4f6;
+      background: #2b2d31;
+      border: 0;
+      border-radius: 999px;
+      padding: 5px 12px;
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button.btn:hover { background: #3b3e45; }
+    button.btn.primary {
+      background: var(--sp-accent);
+      color: #07190d;
+    }
+    button.btn.primary:hover { background: #3be477; }
+    button.circle {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <main id="card">
+    <div class="track">
+      <img id="cover" alt="" hidden referrerpolicy="no-referrer" />
+      <div class="text">
+        <strong id="title">等待播放</strong>
+        <span id="artist"></span>
+      </div>
+      <div class="meta-right">
+        <span id="status" aria-label="播放状态"></span>
+        <span id="time" aria-label="播放时间"></span>
+      </div>
+    </div>
+    <div id="prog-track"><div id="prog-fill"></div></div>
+
+    <div id="tools">
+      <div class="ctrl-block">
+        <div class="ctrl-head">
+          <span>宽度</span>
+          <output id="width-value">340 px</output>
+        </div>
+        <div class="step-row">
+          <button id="width-less" class="btn circle" type="button" aria-label="缩窄悬浮窗">−</button>
+          <input id="width" type="range" min="260" max="620" step="10" />
+          <button id="width-more" class="btn circle" type="button" aria-label="加宽悬浮窗">+</button>
+        </div>
+      </div>
+
+      <div class="ctrl-inline">
+        <span>卡片透明度</span>
+        <input id="opacity" type="range" min="25" max="100" step="1" />
+        <output id="opacity-value">100%</output>
+      </div>
+
+      <div class="ctrl-inline">
+        <span>字体与尺寸</span>
+        <input id="scale" type="range" min="80" max="150" step="5" />
+        <output id="scale-value">100%</output>
+      </div>
+
+      <div class="ctrl-inline">
+        <span>背景底色</span>
+        <input id="bg-opacity" type="range" min="0" max="100" step="2" />
+        <output id="bg-opacity-value">92%</output>
+      </div>
+
+      <div class="actions">
+        <label class="chk"><input id="cover-toggle" type="checkbox" /> 封面</label>
+        <label class="chk"><input id="prog-toggle" type="checkbox" /> 进度</label>
+        <span class="swatches" aria-label="文字颜色">
+          <button class="swatch" type="button" data-color="#ffffff" style="background:#ffffff" title="纯白"></button>
+          <button class="swatch" type="button" data-color="#1ed760" style="background:#1ed760" title="翠绿"></button>
+          <button class="swatch" type="button" data-color="#fde68a" style="background:#fde68a" title="暖金"></button>
+          <input id="color-pick" type="color" value="#ffffff" aria-label="自定义文字颜色" />
+        </span>
+        <button id="lock" class="btn primary" type="button">锁定穿透</button>
+        <button id="close" class="btn" type="button">关闭</button>
+      </div>
+    </div>
+  </main>
+
+  <script src="/now-widget.js" defer></script>
+</body>
+</html>
