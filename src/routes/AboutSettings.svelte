@@ -430,7 +430,6 @@
       <div class="app-name-row">
         <strong>YTM Desk Next</strong>
         <span class="ver-pill">v{ver}</span>
-        <span class="build-tag">gemini 3.8 flash by antigravity</span>
       </div>
       <small>
         {t(`Windows · 引擎：${t(audioEngine?.engine === 'libmpv' ? 'libmpv（已内置）' : 'Windows 原生')} · 当前传输：${transport || 'idle'} · ${t(playing ? '播放中' : '空闲/暂停')} · 队列 ${queueLength} 首`)}{restoreQueue ? ` · ${t('自动恢复队列')}` : ''}{hotkeysEnabled ? ` · ${t('全局热键已开')}` : ''}

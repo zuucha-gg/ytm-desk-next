@@ -369,7 +369,7 @@
   function buildDiagnosticsText() {
     const summary = {
       app: 'YTM Desk Next',
-      version: `${version || '0.9.4'} · gemini 3.8 flash by antigravity`,
+      version: version || '1.1.0',
       platform: 'Windows',
       exportedAt: new Date().toISOString(),
       engine: audioEngine?.engine ?? null,
