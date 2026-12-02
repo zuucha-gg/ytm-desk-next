@@ -44,7 +44,7 @@
   } | null>(null);
   let updateError = $state('');
   let updateInstallMsg = $state('');
-  const ver = $derived(version || '1.1.0');
+  const ver = $derived(version || '1.1.1');
 
   function toggleIncludePreview(next: boolean) {
     includePreview = next;
@@ -82,9 +82,25 @@
 
   const releases = [
     {
+      ver: '1.1.1',
+      date: '03 Dec 2026',
+      current: true,
+      sections: [
+        {
+          title: '1.1.1 体验升级：原版级搜索、双语原曲名、罗马音修正与预览版更新通道',
+          items: [
+            '原版 YouTube Music 级搜索：真实「最佳结果」卡片、拼写纠错、搜索记忆、搜索范围切换（在线/离线与本地/收藏与历史）、登录态搜索与滚动自动翻页。',
+            '歌曲支持双语原曲名显示「(原曲名) - 英文/中文曲名」，并自动缓存加速。',
+            '根治日语/韩语歌词罗马音偶发误翻为汉语拼音或英文翻译的问题，支持行内假名注音展开并保留平文式长音横杠。',
+            '修复切歌歌词串歌、后台运行重复双开实例及一起听悬浮歌词不同步问题；新增「检查预览版更新 (Preview)」通道开关。',
+          ],
+        },
+      ],
+    },
+    {
       ver: '1.1.0',
       date: '30 Nov 2026',
-      current: true,
+      current: false,
       sections: [
         {
           title: '1.1.0 大版本更新：双端全面对齐、声卡/WASAPI 独占、沉浸频谱、跨平台歌单导入与算力接力',
