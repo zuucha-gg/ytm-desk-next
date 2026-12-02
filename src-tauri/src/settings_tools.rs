@@ -293,6 +293,7 @@ pub struct UpdateCheckResult {
     pub current_version: String,
     pub latest_version: String,
     pub has_update: bool,
+    pub is_prerelease: bool,
     pub release_url: String,
     pub download_url: String,
     pub notes: String,
@@ -326,7 +327,11 @@ fn is_newer_version(remote: &str, current: &str) -> bool {
     false
 }
 
-fn parse_release_update(val: &serde_json::Value, current: &str) -> Option<UpdateCheckResult> {
+fn parse_release_update(
+    val: &serde_json::Value,
+    current: &str,
+    force_preview_available: bool,
+) -> Option<UpdateCheckResult> {
     let tag = val["tag_name"]
         .as_str()?
         .trim()
@@ -335,26 +340,39 @@ fn parse_release_update(val: &serde_json::Value, current: &str) -> Option<Update
     if tag.is_empty() {
         return None;
     }
+    let is_prerelease = val["prerelease"].as_bool().unwrap_or(false);
     let url = val["html_url"].as_str().unwrap_or("").to_owned();
     let download_url = val["assets"]
         .as_array()
         .and_then(|assets| {
-            assets.iter().find_map(|a| {
+            let setup = assets.iter().find_map(|a| {
                 let n = a["name"].as_str()?.to_ascii_lowercase();
-                if n.ends_with(".exe") {
+                if n.ends_with(".exe") && n.contains("setup") {
                     a["browser_download_url"].as_str().map(str::to_owned)
                 } else {
                     None
                 }
+            });
+            setup.or_else(|| {
+                assets.iter().find_map(|a| {
+                    let n = a["name"].as_str()?.to_ascii_lowercase();
+                    if n.ends_with(".exe") {
+                        a["browser_download_url"].as_str().map(str::to_owned)
+                    } else {
+                        None
+                    }
+                })
             })
         })
         .unwrap_or_default();
     let notes = val["body"].as_str().unwrap_or("").chars().take(1000).collect();
-    let has_update = is_newer_version(&tag, current);
+    let has_update = is_newer_version(&tag, current)
+        || (force_preview_available && is_prerelease && !tag.eq_ignore_ascii_case(current));
     Some(UpdateCheckResult {
         current_version: current.to_owned(),
         latest_version: tag,
         has_update,
+        is_prerelease,
         release_url: url,
         download_url,
         notes,
@@ -362,8 +380,12 @@ fn parse_release_update(val: &serde_json::Value, current: &str) -> Option<Update
 }
 
 #[tauri::command]
-pub async fn check_app_update(app: AppHandle) -> Result<UpdateCheckResult, String> {
+pub async fn check_app_update(
+    app: AppHandle,
+    include_prerelease: Option<bool>,
+) -> Result<UpdateCheckResult, String> {
     let current = app.package_info().version.to_string();
+    let include_pre = include_prerelease.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let mut agent_builder =
             ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(10)));
@@ -373,33 +395,58 @@ pub async fn check_app_update(app: AppHandle) -> Result<UpdateCheckResult, Strin
             }
         }
         let agent: ureq::Agent = agent_builder.build().into();
-        let resp = agent
-            .get("https://api.github.com/repos/zuucha-gg/ytm-desk-next/releases/latest")
-            .header("User-Agent", "YTM-Desk-Next")
-            .header("Accept", "application/vnd.github+json")
-            .call();
-        if let Ok(mut r) = resp {
-            if r.status().is_success() {
-                if let Ok(val) = r.body_mut().read_json::<serde_json::Value>() {
-                    if let Some(parsed) = parse_release_update(&val, &current) {
-                        return Ok(parsed);
-                    }
-                }
-            }
-        }
         if let Ok(mut r) = agent
-            .get("https://api.github.com/repos/zuucha-gg/ytm-desk-next/releases?per_page=5")
+            .get("https://api.github.com/repos/zuucha-gg/ytm-desk-next/releases?per_page=15")
             .header("User-Agent", "YTM-Desk-Next")
             .header("Accept", "application/vnd.github+json")
             .call()
         {
             if r.status().is_success() {
                 if let Ok(arr) = r.body_mut().read_json::<Vec<serde_json::Value>>() {
-                    if let Some(rel) = arr
+                    let eligible: Vec<&serde_json::Value> = arr
                         .iter()
-                        .find(|v| !v["draft"].as_bool().unwrap_or(false) && !v["prerelease"].as_bool().unwrap_or(false))
-                    {
-                        if let Some(parsed) = parse_release_update(rel, &current) {
+                        .filter(|v| {
+                            !v["draft"].as_bool().unwrap_or(false)
+                                && (include_pre || !v["prerelease"].as_bool().unwrap_or(false))
+                        })
+                        .collect();
+                    // 1. Prefer any strictly higher SemVer release first
+                    for rel in &eligible {
+                        if let Some(parsed) = parse_release_update(rel, &current, false) {
+                            if parsed.has_update {
+                                return Ok(parsed);
+                            }
+                        }
+                    }
+                    // 2. When Preview channel is enabled, surface the newest pre-release build
+                    if include_pre {
+                        if let Some(pre) = eligible
+                            .iter()
+                            .find(|v| v["prerelease"].as_bool().unwrap_or(false))
+                        {
+                            if let Some(parsed) = parse_release_update(pre, &current, true) {
+                                return Ok(parsed);
+                            }
+                        }
+                    }
+                    if let Some(first) = eligible.first() {
+                        if let Some(parsed) = parse_release_update(first, &current, false) {
+                            return Ok(parsed);
+                        }
+                    }
+                }
+            }
+        }
+        if !include_pre {
+            if let Ok(mut r) = agent
+                .get("https://api.github.com/repos/zuucha-gg/ytm-desk-next/releases/latest")
+                .header("User-Agent", "YTM-Desk-Next")
+                .header("Accept", "application/vnd.github+json")
+                .call()
+            {
+                if r.status().is_success() {
+                    if let Ok(val) = r.body_mut().read_json::<serde_json::Value>() {
+                        if let Some(parsed) = parse_release_update(&val, &current, false) {
                             return Ok(parsed);
                         }
                     }
@@ -410,6 +457,7 @@ pub async fn check_app_update(app: AppHandle) -> Result<UpdateCheckResult, Strin
             current_version: current.clone(),
             latest_version: current,
             has_update: false,
+            is_prerelease: false,
             release_url: String::new(),
             download_url: String::new(),
             notes: String::new(),

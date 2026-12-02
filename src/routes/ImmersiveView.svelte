@@ -770,16 +770,6 @@
     opacity: 0.72;
     font-weight: 500;
   }
-  .imm-sweep {
-    color: transparent !important;
-    background: linear-gradient(
-      to right,
-      var(--accent, #1ed760) max(0%, calc(var(--sweep, 0%) - 2%)),
-      rgba(255, 255, 255, 0.42) min(100%, calc(var(--sweep, 0%) + 2%))
-    );
-    -webkit-background-clip: text;
-    background-clip: text;
-  }
   .imm-word {
     color: transparent;
     background: linear-gradient(

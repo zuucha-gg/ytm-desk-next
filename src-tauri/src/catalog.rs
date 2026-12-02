@@ -1101,6 +1101,7 @@ pub(crate) async fn queue_collection(
         if song.title.trim().is_empty() {
             song.title = song.id.clone();
         }
+        crate::phone::apply_cached_bilingual_title(&app, &mut song);
         if i == requested_start || (!start_set && i > requested_start) {
             start = filtered.len();
             start_set = true;
@@ -1110,6 +1111,14 @@ pub(crate) async fn queue_collection(
     if filtered.is_empty() {
         return Err("没有可加入队列的有效歌曲".into());
     }
+    let enrich_list: Vec<Song> = filtered
+        .iter()
+        .skip(start)
+        .take(12)
+        .cloned()
+        .collect();
+    let app_for_enrich = app.clone();
+    let pb_for_enrich = playback.inner().clone();
     let player = playback.inner().clone();
     let (entries, session) = tauri::async_runtime::spawn_blocking(move || {
         let entries: Vec<_> = filtered
@@ -1130,7 +1139,7 @@ pub(crate) async fn queue_collection(
     })
     .await
     .map_err(|error| error.to_string())??;
-    playback
+    let snap = playback
         .request(crate::playback::Command::QueueOnline(
             entries,
             mode,
@@ -1138,7 +1147,9 @@ pub(crate) async fn queue_collection(
             shuffle.unwrap_or_default(),
             session,
         ))
-        .await
+        .await?;
+    crate::phone::spawn_title_enrichment(app_for_enrich, pb_for_enrich, enrich_list);
+    Ok(snap)
 }
 
 pub(crate) async fn play_song(
@@ -1156,6 +1167,9 @@ pub(crate) async fn play_song(
             song.detail = looked.detail;
         }
     }
+    let title_cached = crate::phone::apply_cached_bilingual_title(&app, &mut song);
+    let enrich_song = if title_cached { None } else { Some(song.clone()) };
+    let app_for_enrich = app.clone();
     let id = song.id.clone();
     let player = playback.clone();
     let (path, session) = tauri::async_runtime::spawn_blocking(move || {
@@ -1169,9 +1183,13 @@ pub(crate) async fn play_song(
     })
     .await
     .map_err(|e| e.to_string())??;
-    playback
+    let snap = playback
         .request(crate::playback::Command::PlayOnline(path, song, session))
-        .await
+        .await?;
+    if let Some(s) = enrich_song {
+        crate::phone::spawn_title_enrichment(app_for_enrich, playback, vec![s]);
+    }
+    Ok(snap)
 }
 
 #[cfg(test)]

@@ -297,7 +297,7 @@
 </script>
 
 <div class="poster-backdrop" role="presentation" onclick={onclose}>
-  <div class="poster-modal" role="dialog" aria-modal="true" aria-label={t('歌词海报')} onclick={e => e.stopPropagation()}>
+  <div class="poster-modal" role="dialog" aria-modal="true" tabindex="-1" aria-label={t('歌词海报')} onclick={e => e.stopPropagation()} onkeydown={e => { if (e.key === 'Escape') onclose(); }}>
     <header class="poster-head">
       <div class="poster-title">
         <Sparkles size={16} />

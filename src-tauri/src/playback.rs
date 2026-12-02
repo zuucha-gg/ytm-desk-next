@@ -120,6 +120,8 @@ pub(crate) enum Command {
     ClaimPrepared(PathBuf, mpsc::Sender<NativeSession>),
     #[serde(skip_deserializing)]
     RadioCandidate(String, Option<crate::catalog::Song>),
+    #[serde(skip_deserializing)]
+    UpdateSongTitle(String, String),
     RestoreQueue(bool),
     QueuePreferences(QueuePreferences),
     #[serde(skip_deserializing)]
@@ -222,6 +224,7 @@ impl Playback {
                                 | Command::Equalizer(_)
                                 | Command::ClaimPrepared(..)
                                 | Command::RadioCandidate(..)
+                                | Command::UpdateSongTitle(..)
                         );
                         player.advance();
                         let result = match command {
@@ -1397,6 +1400,20 @@ impl Player {
                                 .ok()
                                 .map(|path| (path, song))
                         });
+                }
+            }
+            Command::UpdateSongTitle(id, title) => {
+                if !title.trim().is_empty() {
+                    for song in self.online.values_mut() {
+                        if song.id == id {
+                            song.title = title.clone();
+                        }
+                    }
+                    if let Some((_, cand)) = self.radio_candidate.as_mut() {
+                        if cand.id == id {
+                            cand.title = title;
+                        }
+                    }
                 }
             }
             Command::Add(paths) => {

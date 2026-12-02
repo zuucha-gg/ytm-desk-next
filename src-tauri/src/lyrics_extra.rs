@@ -705,14 +705,89 @@ fn google_translate_line(agent: &ureq::Agent, text: &str, tl: &str) -> Result<St
         .to_owned())
 }
 
-fn detect_romaji_lang(text: &str) -> &'static str {
-    if text.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c)) {
-        "ja"
-    } else if text.chars().any(|c| ('\u{ac00}'..='\u{d7af}').contains(&c)) {
-        "ko"
-    } else {
-        "zh-CN"
+fn has_kana(text: &str) -> bool {
+    text.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c))
+}
+
+fn has_hangul(text: &str) -> bool {
+    text.chars().any(|c| ('\u{ac00}'..='\u{d7af}').contains(&c))
+}
+
+fn has_han(text: &str) -> bool {
+    text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c) || ('\u{3400}'..='\u{4dbf}').contains(&c))
+}
+
+fn has_cjk_script(text: &str) -> bool {
+    has_kana(text) || has_hangul(text) || has_han(text)
+}
+
+fn has_pinyin_tone_marks(text: &str) -> bool {
+    text.chars().any(|c| matches!(
+        c,
+        'ā'|'á'|'ǎ'|'à'|'ē'|'é'|'ě'|'è'|'ī'|'í'|'ǐ'|'ì'|'ō'|'ó'|'ǒ'|'ò'|'ū'|'ú'|'ǔ'|'ù'|'ǖ'|'ǘ'|'ǚ'|'ǜ'
+        |'Ā'|'Á'|'Ǎ'|'À'|'Ē'|'É'|'Ě'|'È'|'Ī'|'Í'|'Ǐ'|'Ì'|'Ō'|'Ó'|'Ǒ'|'Ò'|'Ū'|'Ú'|'Ǔ'|'Ù'|'Ǖ'|'Ǘ'|'Ǚ'|'Ǜ'
+    ))
+}
+
+fn detect_song_romaji_lang(lines: &[Lyric], mode: &str) -> &'static str {
+    match mode {
+        "ja" => return "ja",
+        "ko" => return "ko",
+        "zh" => return "zh-CN",
+        _ => {}
     }
+    if lines.iter().any(|l| has_kana(&l.text)) {
+        "ja"
+    } else if lines.iter().any(|l| has_hangul(&l.text)) {
+        "ko"
+    } else if lines.iter().any(|l| has_han(&l.text)) {
+        "zh-CN"
+    } else {
+        "auto"
+    }
+}
+
+fn normalize_ja_furigana(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if ('\u{4e00}'..='\u{9fff}').contains(&chars[i]) || ('\u{3400}'..='\u{4dbf}').contains(&chars[i]) {
+            let start_kanji = i;
+            while i < chars.len() && (('\u{4e00}'..='\u{9fff}').contains(&chars[i]) || ('\u{3400}'..='\u{4dbf}').contains(&chars[i])) {
+                i += 1;
+            }
+            if i < chars.len() && (chars[i] == '(' || chars[i] == '（') {
+                let close = if chars[i] == '(' { ')' } else { '）' };
+                let mut j = i + 1;
+                let mut kana_only = false;
+                while j < chars.len() && chars[j] != close {
+                    let ch = chars[j];
+                    if ('\u{3040}'..='\u{30ff}').contains(&ch) || ch == 'ー' {
+                        kana_only = true;
+                        j += 1;
+                    } else {
+                        kana_only = false;
+                        break;
+                    }
+                }
+                if kana_only && j < chars.len() && chars[j] == close {
+                    for &ch in &chars[(i + 1)..j] {
+                        out.push(ch);
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            for &ch in &chars[start_kanji..i] {
+                out.push(ch);
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 fn needs_romanization(text: &str) -> bool {
@@ -724,19 +799,43 @@ fn is_good_romanization(val: &str, original: &str) -> bool {
     !trimmed.is_empty()
         && trimmed != original.trim()
         && trimmed.chars().any(|c| c.is_ascii_alphabetic())
+        && !has_cjk_script(trimmed)
 }
 
-fn google_romanize_line(agent: &ureq::Agent, text: &str) -> Result<String, String> {
-    let sl = detect_romaji_lang(text);
-    let tl = format!("{sl}-Latn");
+fn is_good_romanization_for_lang(val: &str, original: &str, song_lang: &str) -> bool {
+    if !is_good_romanization(val, original) {
+        return false;
+    }
+    if matches!(song_lang, "ja" | "ko") && has_pinyin_tone_marks(val) {
+        return false;
+    }
+    true
+}
+
+fn google_romanize_line(agent: &ureq::Agent, text: &str, song_lang: &str) -> Result<String, String> {
+    let sl = if song_lang != "auto" {
+        song_lang
+    } else if has_kana(text) {
+        "ja"
+    } else if has_hangul(text) {
+        "ko"
+    } else if has_han(text) {
+        "zh-CN"
+    } else {
+        "auto"
+    };
+    let prepared = if sl == "ja" {
+        normalize_ja_furigana(text)
+    } else {
+        text.to_owned()
+    };
     let mut url = url::Url::parse("https://translate.googleapis.com/translate_a/single").unwrap();
     url.query_pairs_mut()
         .append_pair("client", "gtx")
         .append_pair("sl", sl)
-        .append_pair("tl", &tl)
-        .append_pair("dt", "t")
+        .append_pair("tl", "en")
         .append_pair("dt", "rm")
-        .append_pair("q", text);
+        .append_pair("q", &prepared);
     let mut resp = agent.get(url.as_str()).call().map_err(|e| e.to_string())?;
     let val: Value = resp
         .body_mut()
@@ -746,24 +845,15 @@ fn google_romanize_line(agent: &ureq::Agent, text: &str) -> Result<String, Strin
         .map_err(|e| e.to_string())?;
     let segs = val[0].as_array().ok_or("无效罗马音响应")?;
 
+    // Strictly use seg[3] (source-text romanization). Never fall back to seg[2] or dt=t seg[0] (English translation).
     let cand_rm = segs
         .iter()
-        .filter_map(|r| r[3].as_str().or_else(|| r[2].as_str()))
+        .filter_map(|r| r[3].as_str())
         .collect::<Vec<_>>()
         .join(" ");
     let cand_rm = cand_rm.split_whitespace().collect::<Vec<_>>().join(" ");
-    if is_good_romanization(&cand_rm, text) {
+    if is_good_romanization_for_lang(&cand_rm, text, sl) {
         return Ok(cand_rm);
-    }
-
-    let cand_tr = segs
-        .iter()
-        .filter_map(|r| r[0].as_str())
-        .collect::<Vec<_>>()
-        .join("");
-    let cand_tr = cand_tr.split_whitespace().collect::<Vec<_>>().join(" ");
-    if is_good_romanization(&cand_tr, text) {
-        return Ok(cand_tr);
     }
     Ok(String::new())
 }
@@ -824,6 +914,7 @@ pub async fn enrich_lyrics(
         }
 
         let agent = http_agent(12);
+        let song_lang = detect_song_romaji_lang(&lines, &cfg.romanization_mode);
         let mut out = lines;
         let mut sources = Vec::new();
         let mut errors = Vec::new();
@@ -958,7 +1049,9 @@ pub async fn enrich_lyrics(
                                         } else if item["needsTranslation"].as_bool() == Some(false) {
                                             entry.translation_done = true;
                                         }
-                                        if !is_good_romanization(&entry.romanization, t) && is_good_romanization(rm, t) {
+                                        if !is_good_romanization_for_lang(&entry.romanization, t, song_lang)
+                                            && is_good_romanization_for_lang(rm, t, song_lang)
+                                        {
                                             entry.romanization = rm.to_owned();
                                         }
                                     }
@@ -1020,9 +1113,9 @@ pub async fn enrich_lyrics(
                                             None
                                         };
                                         let rm = if want_r {
-                                            google_romanize_line(&w_agent, &text)
+                                            google_romanize_line(&w_agent, &text, song_lang)
                                                 .ok()
-                                                .filter(|r| is_good_romanization(r, &text))
+                                                .filter(|r| is_good_romanization_for_lang(r, &text, song_lang))
                                         } else {
                                             None
                                         };

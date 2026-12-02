@@ -458,6 +458,7 @@
     currentVersion: string;
     latestVersion: string;
     hasUpdate: boolean;
+    isPrerelease?: boolean;
     releaseUrl: string;
     downloadUrl: string;
     notes: string;
@@ -465,14 +466,18 @@
   let availableUpdate = $state<UpdateBannerInfo | null>(null);
   let updateInstalling = $state(false);
 
-  async function checkAppUpdateSilently() {
+  async function checkAppUpdateSilently(ignoreSkip = false) {
     if (!isTauri()) return;
     try {
-      const res = await invoke<UpdateBannerInfo>('check_app_update');
+      let includePrerelease = false;
+      try { includePrerelease = localStorage.getItem('ytm-include-prerelease-updates') === '1'; } catch {}
+      const res = await invoke<UpdateBannerInfo>('check_app_update', { includePrerelease });
       if (!res?.hasUpdate || !res.latestVersion) return;
-      let skipped = '';
-      try { skipped = localStorage.getItem('ytm-skipped-update-version') ?? ''; } catch {}
-      if (skipped === res.latestVersion) return;
+      if (!ignoreSkip) {
+        let skipped = '';
+        try { skipped = localStorage.getItem('ytm-skipped-update-version') ?? ''; } catch {}
+        if (skipped === res.latestVersion) return;
+      }
       availableUpdate = res;
     } catch {}
   }
@@ -726,13 +731,18 @@
       enrichmentNonce += 1;
       lyricRefreshNonce += 1;
     };
+    const onUpdateChannelChanged = () => {
+      void checkAppUpdateSilently(true);
+    };
     const unsubContextMenu = registerContextMenuListener(req => { contextRequest = req; });
     window.addEventListener('ytm-lyrics-refresh', onLyricsRefresh);
+    window.addEventListener('ytm-update-channel-changed', onUpdateChannelChanged);
     return () => {
       unlistenProfile?.();
       unlistenEnrich?.();
       unsubContextMenu();
       window.removeEventListener('ytm-lyrics-refresh', onLyricsRefresh);
+      window.removeEventListener('ytm-update-channel-changed', onUpdateChannelChanged);
     };
   });
   let searchInput: HTMLInputElement;
@@ -1066,12 +1076,69 @@
   let searchRevision = 0;
   let suggestions=$state<string[]>([]), suggestionItems=$state<Song[]>([]), searchFocused=$state(false);
   let searchHistory=$state<string[]>((() => {
-    try { const raw = JSON.parse(localStorage.getItem('next-search-history') ?? '[]'); return Array.isArray(raw) ? raw.filter((s): s is string => typeof s === 'string').slice(0, 12) : []; } catch { return []; }
+    try { const raw = JSON.parse(localStorage.getItem('next-search-history') ?? '[]'); return Array.isArray(raw) ? raw.filter((s): s is string => typeof s === 'string' && !!s.trim()).slice(0, 20) : []; } catch { return []; }
   })());
-  type SearchTab = 'all' | 'song' | 'video' | 'album' | 'artist' | 'playlist';
+  function saveSearchHistory(next: string[]) {
+    searchHistory = next.slice(0, 20);
+    try { localStorage.setItem('next-search-history', JSON.stringify(searchHistory)); } catch {}
+  }
+  function removeSearchHistory(term: string) {
+    saveSearchHistory(searchHistory.filter(x => x !== term));
+  }
+  function clearSearchHistory() {
+    saveSearchHistory([]);
+  }
+  const matchedSearchHistory = $derived(
+    query.trim()
+      ? searchHistory.filter(h => h.toLowerCase().includes(query.trim().toLowerCase())).slice(0, 3)
+      : searchHistory.slice(0, 8)
+  );
+  type SearchTab = 'all' | 'song' | 'video' | 'album' | 'artist' | 'playlist' | 'podcast';
+  type SearchScope = 'online' | 'offline' | 'library';
+  type UnifiedSearchRes = {
+    topResult?: Song | null;
+    songs: Song[];
+    videos: Song[];
+    albums: Song[];
+    artists: Song[];
+    playlists: Song[];
+    podcasts: Song[];
+    didYouMean?: string | null;
+    continuation?: string | null;
+    items: Song[];
+  };
+  let searchScope = $state<SearchScope>('online');
   let searchTab = $state<SearchTab>('all');
-  let searchCategories = $state<{ song: Song[]; video: Song[]; album: Song[]; artist: Song[]; playlist: Song[] }>({
-    song: [], video: [], album: [], artist: [], playlist: [],
+  let searchTopResult = $state<Song | null>(null);
+  let searchDidYouMean = $state('');
+  let searchLoadingMore = $state(false);
+  let searchLoadedTabs = $state<Record<string, boolean>>({});
+  let searchContinuations = $state<Record<string, string | null>>({});
+  let searchCategories = $state<{ song: Song[]; video: Song[]; album: Song[]; artist: Song[]; playlist: Song[]; podcast: Song[] }>({
+    song: [], video: [], album: [], artist: [], playlist: [], podcast: [],
+  });
+  const localOfflineMatches = $derived.by(() => {
+    const q = submitted.trim().toLowerCase();
+    if (!q) return [];
+    const seen = new Set<string>();
+    return downloads.filter(s => {
+      if (seen.has(s.id)) return false;
+      const hit = s.title.toLowerCase().includes(q) || (s.detail ?? '').toLowerCase().includes(q);
+      if (hit) seen.add(s.id);
+      return hit;
+    });
+  });
+  const localLibraryMatches = $derived.by(() => {
+    const q = submitted.trim().toLowerCase();
+    if (!q) return [];
+    const seen = new Set<string>();
+    const combined: Song[] = [...favorites, ...history.map(h => h.song)];
+    return combined.filter(s => {
+      if (!s?.id || seen.has(s.id)) return false;
+      const hit = s.title.toLowerCase().includes(q) || (s.detail ?? '').toLowerCase().includes(q);
+      if (hit) seen.add(s.id);
+      return hit;
+    });
   });
   let highlightedSuggestion = $state(-1);
   let smart=$state(false), downloads=$state<Song[]>([]);
@@ -2145,40 +2212,152 @@
       ? (highlightedSuggestion + 1) % total
       : highlightedSuggestion <= 0 ? total - 1 : highlightedSuggestion - 1;
   }
+  function autoLoadMore(node: HTMLElement) {
+    if (typeof IntersectionObserver === 'undefined') return;
+    const obs = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting) && !searchLoadingMore && searchContinuations[searchTab]) {
+        void loadMoreSearch();
+      }
+    }, { rootMargin: '220px' });
+    obs.observe(node);
+    return { destroy() { obs.disconnect(); } };
+  }
+
+  function currentSearchHl(): string {
+    const lang = (locale || '').toLowerCase();
+    if (lang.startsWith('zh-tw') || lang.startsWith('zh-hk')) return 'zh-TW';
+    if (lang.startsWith('zh')) return 'zh-CN';
+    if (lang.startsWith('ja')) return 'ja';
+    if (lang.startsWith('ko')) return 'ko';
+    return 'en';
+  }
+
+  function enrichSearchSongTitles(ticket: number, songs: Song[], kind: 'song' | 'video' = 'song') {
+    if (!isTauri() || !songs.length) return;
+    void invoke<Record<string, string>>('resolve_original_titles', { songs: songs.slice(0, 16) })
+      .then(map => {
+        if (ticket !== searchRevision || !map || !Object.keys(map).length) return;
+        const patchList = (list: Song[]) => list.map(s => (map[s.id] ? { ...s, title: map[s.id] } : s));
+        if (kind === 'song') {
+          results = patchList(results);
+          searchCategories = { ...searchCategories, song: patchList(searchCategories.song) };
+          if (searchTopResult && map[searchTopResult.id]) {
+            searchTopResult = { ...searchTopResult, title: map[searchTopResult.id] };
+          }
+        } else {
+          searchCategories = { ...searchCategories, video: patchList(searchCategories.video) };
+        }
+      })
+      .catch(() => {});
+  }
+
+  async function selectSearchTab(nextTab: SearchTab) {
+    searchTab = nextTab;
+    if (searchScope !== 'online' || !submitted || nextTab === 'all' || searchLoadedTabs[nextTab]) return;
+    const ticket = searchRevision;
+    searchLoadingMore = true;
+    try {
+      const res = await invoke<UnifiedSearchRes>('search_unified', {
+        query: submitted,
+        kind: nextTab,
+        hl: currentSearchHl(),
+      });
+      if (ticket !== searchRevision) return;
+      const rows = res.items ?? [];
+      searchLoadedTabs = { ...searchLoadedTabs, [nextTab]: true };
+      searchContinuations = { ...searchContinuations, [nextTab]: res.continuation ?? null };
+      if (nextTab === 'song') {
+        results = rows;
+        searchCategories = { ...searchCategories, song: rows };
+        enrichSearchSongTitles(ticket, rows, 'song');
+      } else {
+        searchCategories = { ...searchCategories, [nextTab]: rows };
+        if (nextTab === 'video') enrichSearchSongTitles(ticket, rows, 'video');
+      }
+      if (!searchDidYouMean && res.didYouMean) searchDidYouMean = res.didYouMean;
+    } catch {}
+    finally {
+      if (ticket === searchRevision) searchLoadingMore = false;
+    }
+  }
+
+  async function loadMoreSearch() {
+    if (searchScope !== 'online' || searchLoadingMore || searchTab === 'all') return;
+    const cont = searchContinuations[searchTab];
+    if (!cont) return;
+    const ticket = searchRevision;
+    const activeTab = searchTab;
+    searchLoadingMore = true;
+    try {
+      const res = await invoke<UnifiedSearchRes>('search_unified', {
+        query: submitted,
+        kind: activeTab,
+        continuation: cont,
+        hl: currentSearchHl(),
+      });
+      if (ticket !== searchRevision) return;
+      const incoming = res.items ?? [];
+      searchContinuations = { ...searchContinuations, [activeTab]: res.continuation ?? null };
+      if (activeTab === 'song') {
+        const seen = new Set(results.map(s => s.id));
+        const merged = [...results, ...incoming.filter(s => !seen.has(s.id))];
+        results = merged;
+        searchCategories = { ...searchCategories, song: merged };
+        enrichSearchSongTitles(ticket, incoming, 'song');
+      } else {
+        const prev = searchCategories[activeTab];
+        const seen = new Set(prev.map(s => s.id));
+        const merged = [...prev, ...incoming.filter(s => !seen.has(s.id))];
+        searchCategories = { ...searchCategories, [activeTab]: merged };
+        if (activeTab === 'video') enrichSearchSongTitles(ticket, incoming, 'video');
+      }
+    } catch {}
+    finally {
+      if (ticket === searchRevision) searchLoadingMore = false;
+    }
+  }
+
   async function search() {
     const term = query.trim();
     if (!term) return;
     const ticket = ++searchRevision;
-    searchFocused=false;
+    searchFocused = false;
     view = 'search';
     submitted = term;
-    searching = true;
+    searchTab = 'all';
     searchError = '';
+    searchTopResult = null;
+    searchDidYouMean = '';
+    searchLoadedTabs = {};
+    searchContinuations = {};
     results = [];
-    searchCategories = { song: [], video: [], album: [], artist: [], playlist: [] };
-    searchHistory = [term, ...searchHistory.filter(x => x.toLowerCase() !== term.toLowerCase())].slice(0, 12);
-    try { localStorage.setItem('next-search-history', JSON.stringify(searchHistory)); } catch {}
+    searchCategories = { song: [], video: [], album: [], artist: [], playlist: [], podcast: [] };
+    saveSearchHistory([term, ...searchHistory.filter(x => x.toLowerCase() !== term.toLowerCase())]);
+    if (searchScope !== 'online') {
+      searching = false;
+      return;
+    }
+    searching = true;
     try {
-      const [songsRes, videoRes, albumRes, artistRes, playlistRes] = await Promise.allSettled([
-        invoke<Song[]>('search_music', { query: term }),
-        invoke<Song[]>('discover_cards', { query: term, kind: 'video' }),
-        invoke<Song[]>('discover_cards', { query: term, kind: 'album' }),
-        invoke<Song[]>('discover_cards', { query: term, kind: 'artist' }),
-        invoke<Song[]>('discover_cards', { query: term, kind: 'playlist' }),
-      ]);
+      const res = await invoke<UnifiedSearchRes>('search_unified', {
+        query: term,
+        kind: 'all',
+        hl: currentSearchHl(),
+      });
       if (ticket !== searchRevision) return;
-      const songs = songsRes.status === 'fulfilled' ? songsRes.value : [];
+      const songs = res.songs ?? [];
       results = songs;
+      searchTopResult = res.topResult ?? null;
+      searchDidYouMean = res.didYouMean ?? '';
       searchCategories = {
         song: songs,
-        video: videoRes.status === 'fulfilled' ? videoRes.value : [],
-        album: albumRes.status === 'fulfilled' ? albumRes.value : [],
-        artist: artistRes.status === 'fulfilled' ? artistRes.value : [],
-        playlist: playlistRes.status === 'fulfilled' ? playlistRes.value : [],
+        video: res.videos ?? [],
+        album: res.albums ?? [],
+        artist: res.artists ?? [],
+        playlist: res.playlists ?? [],
+        podcast: res.podcasts ?? [],
       };
-      if (songsRes.status === 'rejected' && !songs.length) {
-        searchError = String(songsRes.reason);
-      }
+      enrichSearchSongTitles(ticket, songs, 'song');
     } catch (reason) {
       if (ticket === searchRevision) searchError = String(reason);
     } finally {
@@ -2671,7 +2850,7 @@
         {#if query}
           <button class="icon clear" type="button" aria-label="清空搜索" title="清空搜索" onclick={() => { query = ''; searchInput?.focus(); }}><X size={17} /></button>
         {:else}<kbd>Ctrl K</kbd>{/if}
-        {#if searchFocused && (suggestionItems.length || suggestions.length || (!query.trim() && searchHistory.length))}
+        {#if searchFocused && (suggestionItems.length || suggestions.length || matchedSearchHistory.length)}
           <ul class="suggestions rich-suggestions" aria-label="搜索联想">
             {#each suggestionItems.slice(0, 5) as item (`sug-${item.id}`)}
               <li>
@@ -2684,12 +2863,15 @@
                 </button>
               </li>
             {/each}
-            {#if suggestionItems.length && suggestions.length}
+            {#if suggestionItems.length && (suggestions.length || matchedSearchHistory.length)}
               <li class="sug-divider" aria-hidden="true"></li>
             {/if}
             {#if query.trim()}
-              {#each searchHistory.filter(h => h.toLowerCase().includes(query.trim().toLowerCase())).slice(0, 2) as h (h)}
-                <li><button type="button" onpointerdown={e => e.preventDefault()} onclick={() => pickSuggestion(h)}><History size={15}/><span>{h}</span></button></li>
+              {#each matchedSearchHistory as h (h)}
+                <li class="sug-history-row">
+                  <button class="sug-history-main" type="button" onpointerdown={e => e.preventDefault()} onclick={() => pickSuggestion(h)}><History size={15}/><span>{h}</span></button>
+                  <button class="sug-del" type="button" aria-label={t('删除')} title={t('删除')} onpointerdown={e => e.preventDefault()} onclick={() => removeSearchHistory(h)}><X size={13}/></button>
+                </li>
               {/each}
               {#each suggestions.slice(0, 6) as term, index}
                 <li><button class:highlighted={highlightedSuggestion === index} type="button" onpointerdown={e => e.preventDefault()} onclick={() => pickSuggestion(term)}><Search size={15}/><span>{term}</span></button></li>
@@ -2700,8 +2882,15 @@
                 </button>
               </li>
             {:else}
-              {#each searchHistory.slice(0, 6) as h (h)}
-                <li><button type="button" onpointerdown={e => e.preventDefault()} onclick={() => pickSuggestion(h)}><History size={15}/><span>{h}</span></button></li>
+              <li class="sug-history-head">
+                <span>{t('搜索历史')}</span>
+                <button type="button" onpointerdown={e => e.preventDefault()} onclick={clearSearchHistory}>{t('清空')}</button>
+              </li>
+              {#each matchedSearchHistory as h (h)}
+                <li class="sug-history-row">
+                  <button class="sug-history-main" type="button" onpointerdown={e => e.preventDefault()} onclick={() => pickSuggestion(h)}><History size={15}/><span>{h}</span></button>
+                  <button class="sug-del" type="button" aria-label={t('删除')} title={t('删除')} onpointerdown={e => e.preventDefault()} onclick={() => removeSearchHistory(h)}><X size={13}/></button>
+                </li>
               {/each}
             {/if}
           </ul>
@@ -3059,29 +3248,75 @@
           <div class="heading search-head">
             <h1>{submitted || t('搜索')}</h1>
             {#if submitted}
-              <div class="search-filter-pills" role="tablist" aria-label="搜索分类">
+              <div class="search-scope-row" role="tablist" aria-label="搜索范围">
                 {#each [
-                  ['all', '全部'],
-                  ['song', '歌曲'],
-                  ['video', '影片'],
-                  ['album', '专辑'],
-                  ['artist', '演出者'],
-                  ['playlist', '播放清单'],
-                ] as [tabId, tabLabel] (tabId)}
+                  ['online', 'YouTube Music'],
+                  ['offline', '离线与本地'],
+                  ['library', '收藏与历史'],
+                ] as [scopeId, scopeLabel] (scopeId)}
                   <button
                     role="tab"
-                    aria-selected={searchTab === tabId}
-                    class="pill"
-                    class:active={searchTab === tabId}
-                    onclick={() => (searchTab = tabId as SearchTab)}
+                    aria-selected={searchScope === scopeId}
+                    class="pill scope-pill"
+                    class:active={searchScope === scopeId}
+                    onclick={() => {
+                      searchScope = scopeId as SearchScope;
+                      if (scopeId === 'online' && !results.length && !searchCategories.artist.length && !searchCategories.album.length && !searching) {
+                        void search();
+                      }
+                    }}
                   >
-                    {t(tabLabel)}
+                    {t(scopeLabel)}
                   </button>
                 {/each}
               </div>
+              {#if searchScope === 'online'}
+                <div class="search-filter-pills" role="tablist" aria-label="搜索分类">
+                  {#each [
+                    ['all', '全部'],
+                    ['song', '歌曲'],
+                    ['video', '影片'],
+                    ['album', '专辑'],
+                    ['artist', '演出者'],
+                    ['playlist', '播放清单'],
+                    ['podcast', '播客'],
+                  ] as [tabId, tabLabel] (tabId)}
+                    <button
+                      role="tab"
+                      aria-selected={searchTab === tabId}
+                      class="pill"
+                      class:active={searchTab === tabId}
+                      onclick={() => void selectSearchTab(tabId as SearchTab)}
+                    >
+                      {t(tabLabel)}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
             {/if}
           </div>
-          {#if searching}<p class="hint" role="status">{t('正在搜索…')}</p>
+          {#if submitted && searchScope === 'online' && searchDidYouMean && searchDidYouMean.toLowerCase() !== submitted.toLowerCase()}
+            <div class="search-dym-bar">
+              <span>{t('你是不是要找：')}</span>
+              <button class="link-btn" onclick={() => { query = searchDidYouMean; void search(); }}>「{searchDidYouMean}」</button>
+            </div>
+          {/if}
+          {#if submitted && searchScope !== 'online'}
+            {@const localList = searchScope === 'offline' ? localOfflineMatches : localLibraryMatches}
+            {#if !localList.length}
+              <p class="hint">{t(searchScope === 'offline' ? '离线下载中没有匹配的歌曲。' : '收藏与播放历史中没有匹配的歌曲。')}</p>
+            {:else}
+              <ol class="tracks">
+                {#each localList as song, idx (`local-${searchScope}-${song.id}-${idx}`)}
+                  <li class="search-track">
+                    <button use:contextTrigger={() => coords => showTrackContextMenu(coords, song)} disabled={busy} onclick={() => playOnline(song)}><span class="thumb"><Artwork item={song}/></span><span class="track-name"><strong>{song.title}</strong><small>{song.detail}</small></span><Play size={16} /></button>
+                    <button class="icon" title="接下来播放" disabled={busy} onclick={() => queueSongs([song],'next')}><ListMusic size={17}/></button>
+                    <button class="icon" title="收藏" aria-pressed={favoriteIds.has(song.id)} onclick={() => toggleFavorite(song)}><Heart size={17} fill={favoriteIds.has(song.id) ? 'currentColor' : 'none'}/></button>
+                  </li>
+                {/each}
+              </ol>
+            {/if}
+          {:else if searching}<p class="hint" role="status">{t('正在搜索…')}</p>
           {:else if searchError}<div class="hint" role="alert">{searchError} <button class="pill" onclick={search}>{t('重试')}</button></div>
           {:else if !submitted}
             <div class="search-browse">
@@ -3182,8 +3417,8 @@
               {/if}
             </div>
           {:else if searchTab === 'all'}
-            {@const topEntity = searchCategories.artist[0] ?? allowedResults[0] ?? searchCategories.album[0]}
-            {#if !allowedResults.length && !searchCategories.album.length && !searchCategories.artist.length && !searchCategories.video.length}
+            {@const topEntity = searchTopResult ?? allowedResults[0] ?? searchCategories.artist[0] ?? searchCategories.album[0]}
+            {#if !topEntity && !allowedResults.length && !searchCategories.album.length && !searchCategories.artist.length && !searchCategories.video.length && !searchCategories.playlist.length && !searchCategories.podcast.length}
               <p class="hint">{t('找不到匹配的内容。')}</p>
             {:else}
               <div class="search-all-layout">
@@ -3204,7 +3439,7 @@
                       <section class="search-top-songs">
                         <div class="search-sec-head">
                           <h3>{t('歌曲')}</h3>
-                          <button class="link-btn" onclick={() => (searchTab = 'song')}>{t('查看全部')} ›</button>
+                          <button class="link-btn" onclick={() => void selectSearchTab('song')}>{t('查看全部')} ›</button>
                         </div>
                         <ol class="tracks">
                           {#each allowedResults.slice(0, 4) as song (song.id)}
@@ -3221,7 +3456,7 @@
 
                 {#if searchCategories.album.length}
                   <section class="search-sec">
-                    <div class="search-sec-head"><h3>{t('专辑')}</h3><button class="link-btn" onclick={() => (searchTab = 'album')}>{t('查看全部')} ›</button></div>
+                    <div class="search-sec-head"><h3>{t('专辑')}</h3><button class="link-btn" onclick={() => void selectSearchTab('album')}>{t('查看全部')} ›</button></div>
                     <div class="search-card-grid">
                       {#each searchCategories.album.slice(0, 6) as item, i (`alb-${item.id}-${i}`)}
                         <button class="search-grid-card" onclick={() => handleSuggestionItem(item)}>
@@ -3236,7 +3471,7 @@
 
                 {#if searchCategories.artist.length}
                   <section class="search-sec">
-                    <div class="search-sec-head"><h3>{t('演出者')}</h3><button class="link-btn" onclick={() => (searchTab = 'artist')}>{t('查看全部')} ›</button></div>
+                    <div class="search-sec-head"><h3>{t('演出者')}</h3><button class="link-btn" onclick={() => void selectSearchTab('artist')}>{t('查看全部')} ›</button></div>
                     <div class="search-card-grid">
                       {#each searchCategories.artist.slice(0, 6) as item, i (`art-${item.id}-${i}`)}
                         <button class="search-grid-card is-artist" onclick={() => handleSuggestionItem(item)}>
@@ -3251,7 +3486,7 @@
 
                 {#if searchCategories.video.length}
                   <section class="search-sec">
-                    <div class="search-sec-head"><h3>{t('影片')}</h3><button class="link-btn" onclick={() => (searchTab = 'video')}>{t('查看全部')} ›</button></div>
+                    <div class="search-sec-head"><h3>{t('影片')}</h3><button class="link-btn" onclick={() => void selectSearchTab('video')}>{t('查看全部')} ›</button></div>
                     <ol class="tracks">
                       {#each searchCategories.video.slice(0, 4) as song, i (`vid-${song.id}-${i}`)}
                         <li class="search-track">
@@ -3264,9 +3499,24 @@
 
                 {#if searchCategories.playlist.length}
                   <section class="search-sec">
-                    <div class="search-sec-head"><h3>{t('播放清单')}</h3><button class="link-btn" onclick={() => (searchTab = 'playlist')}>{t('查看全部')} ›</button></div>
+                    <div class="search-sec-head"><h3>{t('播放清单')}</h3><button class="link-btn" onclick={() => void selectSearchTab('playlist')}>{t('查看全部')} ›</button></div>
                     <div class="search-card-grid">
                       {#each searchCategories.playlist.slice(0, 6) as item, i (`pl-${item.id}-${i}`)}
+                        <button class="search-grid-card" onclick={() => handleSuggestionItem(item)}>
+                          <div class="search-grid-art"><Artwork {item} /></div>
+                          <strong>{item.title}</strong>
+                          <small>{item.detail}</small>
+                        </button>
+                      {/each}
+                    </div>
+                  </section>
+                {/if}
+
+                {#if searchCategories.podcast.length}
+                  <section class="search-sec">
+                    <div class="search-sec-head"><h3>{t('播客')}</h3><button class="link-btn" onclick={() => void selectSearchTab('podcast')}>{t('查看全部')} ›</button></div>
+                    <div class="search-card-grid">
+                      {#each searchCategories.podcast.slice(0, 6) as item, i (`pod-${item.id}-${i}`)}
                         <button class="search-grid-card" onclick={() => handleSuggestionItem(item)}>
                           <div class="search-grid-art"><Artwork {item} /></div>
                           <strong>{item.title}</strong>
@@ -3280,7 +3530,9 @@
             {/if}
           {:else if searchTab === 'song' || searchTab === 'video'}
             {@const listRows = searchTab === 'song' ? allowedResults : searchCategories.video}
-            {#if !listRows.length}
+            {#if !listRows.length && searchLoadingMore}
+              <p class="hint" role="status">{t('正在加载…')}</p>
+            {:else if !listRows.length}
               <p class="hint">{t(searchTab === 'song' ? '找不到匹配的歌曲。' : '找不到匹配的影片。')}</p>
             {:else}
               <ol class="tracks">{#each listRows as song, idx (`${searchTab}-${song.id}-${idx}`)}
@@ -3290,10 +3542,17 @@
                   <button class="icon" title="收藏" aria-label={'收藏 ' + song.title} aria-pressed={favoriteIds.has(song.id)} onclick={() => toggleFavorite(song)}><Heart size={17} fill={favoriteIds.has(song.id) ? 'currentColor' : 'none'}/></button>
                 </li>
               {/each}</ol>
+              {#if searchContinuations[searchTab]}
+                <div class="search-more-row" use:autoLoadMore>
+                  <button class="pill" disabled={searchLoadingMore} onclick={() => void loadMoreSearch()}>{searchLoadingMore ? t('正在加载…') : t('加载更多结果')}</button>
+                </div>
+              {/if}
             {/if}
           {:else}
             {@const gridRows = searchCategories[searchTab]}
-            {#if !gridRows.length}
+            {#if !gridRows.length && searchLoadingMore}
+              <p class="hint" role="status">{t('正在加载…')}</p>
+            {:else if !gridRows.length}
               <p class="hint">{t('找不到匹配的结果。')}</p>
             {:else}
               <div class="search-card-grid">
@@ -3305,6 +3564,11 @@
                   </button>
                 {/each}
               </div>
+              {#if searchContinuations[searchTab]}
+                <div class="search-more-row" use:autoLoadMore>
+                  <button class="pill" disabled={searchLoadingMore} onclick={() => void loadMoreSearch()}>{searchLoadingMore ? t('正在加载…') : t('加载更多结果')}</button>
+                </div>
+              {/if}
             {/if}
           {/if}
           </div>
@@ -3781,9 +4045,10 @@
     </div>
   </footer>
   {#if availableUpdate}
-    <aside class="update-banner" role="dialog" aria-label={t('发现新版本')}>
+    <div class="update-banner" role="status" aria-live="polite" aria-label={t('发现新版本')}>
       <div class="update-banner-head">
-        <strong>{t('发现新版本')} v{availableUpdate.latestVersion}</strong>
+        <strong>{t(availableUpdate.isPrerelease ? '发现预览版' : '发现新版本')} v{availableUpdate.latestVersion}</strong>
+        {#if availableUpdate.isPrerelease}<span class="update-preview-tag">Preview</span>{/if}
         <span class="update-banner-ver">v{availableUpdate.currentVersion} → v{availableUpdate.latestVersion}</span>
         <button class="icon" aria-label={t('稍后')} disabled={updateInstalling} onclick={() => (availableUpdate = null)}><X size={15}/></button>
       </div>
@@ -3801,7 +4066,7 @@
         {/if}
         <button class="pill" disabled={updateInstalling} onclick={skipAvailableUpdate}>{t('跳过此版本')}</button>
       </div>
-    </aside>
+    </div>
   {/if}
   {#if toastMessage}
     <div class="toast-pill" role="status">{toastMessage}</div>

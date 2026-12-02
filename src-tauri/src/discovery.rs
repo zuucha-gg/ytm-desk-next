@@ -94,13 +94,123 @@ pub struct Shelf {
     pub(crate) items: Vec<Item>,
 }
 
-pub(crate) fn request(endpoint: &str, mut body: Value) -> Result<Value, String> {
+fn sha1_hex(input: &[u8]) -> String {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (input.len() as u64) * 8;
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    format!("{:08x}{:08x}{:08x}{:08x}{:08x}", h[0], h[1], h[2], h[3], h[4])
+}
+
+fn ytm_auth_headers(app: &tauri::AppHandle) -> Option<(String, String)> {
+    use tauri::Manager;
+    let win = app.get_webview_window("account").or_else(|| app.get_webview_window("main"))?;
+    let cookies = win.cookies_for_url("https://music.youtube.com/".parse().ok()?).ok()?;
+    let mut sapisid: Option<String> = None;
+    let mut pairs = Vec::new();
+    for c in &cookies {
+        let name = c.name();
+        let val = c.value();
+        if !name.is_empty() && !val.is_empty() {
+            if name == "__Secure-3PAPISID" || (name == "SAPISID" && sapisid.is_none()) {
+                sapisid = Some(val.to_owned());
+            }
+            pairs.push(format!("{name}={val}"));
+        }
+    }
+    let sid = sapisid?;
+    if pairs.is_empty() {
+        return None;
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let origin = "https://music.youtube.com";
+    let hash = sha1_hex(format!("{ts} {sid} {origin}").as_bytes());
+    let auth = format!("SAPISIDHASH {ts}_{hash} SAPISID1PHASH {ts}_{hash} SAPISID3PHASH {ts}_{hash}");
+    Some((pairs.join("; "), auth))
+}
+
+pub(crate) fn request_hl_authed(
+    endpoint: &str,
+    body: Value,
+    hl: &str,
+    auth: Option<&(String, String)>,
+) -> Result<Value, String> {
+    if let Some((cookie, auth_hdr)) = auth {
+        let lang = if hl.trim().is_empty() { "en" } else { hl.trim() };
+        let mut req_body = body.clone();
+        req_body["context"] =
+            json!({"client":{"clientName":"WEB_REMIX","clientVersion":"1.20251119.01.00","hl":lang}});
+        let mut builder = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15)));
+        if let Some(proxy_url) = crate::settings_tools::current_proxy() {
+            if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
+                builder = builder.proxy(Some(proxy));
+            }
+        }
+        let agent: ureq::Agent = builder.build().into();
+        if let Ok(mut resp) = agent
+            .post(format!("https://music.youtube.com/youtubei/v1/{endpoint}"))
+            .header("Cookie", cookie)
+            .header("Authorization", auth_hdr)
+            .header("Origin", "https://music.youtube.com")
+            .header("X-Origin", "https://music.youtube.com")
+            .header("X-Goog-AuthUser", "0")
+            .send_json(req_body)
+        {
+            if let Ok(val) = resp.body_mut().with_config().limit(8_000_000).read_json::<Value>() {
+                return Ok(val);
+            }
+        }
+    }
+    request_hl(endpoint, body, hl)
+}
+
+pub(crate) fn request_hl(endpoint: &str, mut body: Value, hl: &str) -> Result<Value, String> {
+    let lang = if hl.trim().is_empty() { "en" } else { hl.trim() };
     body["context"] =
-        json!({"client":{"clientName":"WEB_REMIX","clientVersion":"1.20251119.01.00","hl":"en"}});
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .build()
-        .into();
+        json!({"client":{"clientName":"WEB_REMIX","clientVersion":"1.20251119.01.00","hl":lang}});
+    let mut builder = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15)));
+    if let Some(proxy_url) = crate::settings_tools::current_proxy() {
+        if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
+            builder = builder.proxy(Some(proxy));
+        }
+    }
+    let agent: ureq::Agent = builder.build().into();
     agent
         .post(format!("https://music.youtube.com/youtubei/v1/{endpoint}"))
         .send_json(body)
@@ -110,6 +220,10 @@ pub(crate) fn request(endpoint: &str, mut body: Value) -> Result<Value, String> 
         .limit(8_000_000)
         .read_json()
         .map_err(|e| e.to_string())
+}
+
+pub(crate) fn request(endpoint: &str, body: Value) -> Result<Value, String> {
+    request_hl(endpoint, body, "en")
 }
 
 fn runs(value: &Value) -> String {
@@ -376,12 +490,12 @@ pub struct RichSuggestions {
 }
 
 #[tauri::command]
-pub async fn search_suggestions(query: String) -> Result<Vec<String>, String> {
-    Ok(search_suggestions_rich(query).await?.queries)
+pub async fn search_suggestions(app: tauri::AppHandle, query: String) -> Result<Vec<String>, String> {
+    Ok(search_suggestions_rich(app, query).await?.queries)
 }
 
 #[tauri::command]
-pub async fn search_suggestions_rich(query: String) -> Result<RichSuggestions, String> {
+pub async fn search_suggestions_rich(app: tauri::AppHandle, query: String) -> Result<RichSuggestions, String> {
     let query = query.trim().to_owned();
     if query.is_empty() || query.chars().count() > 160 {
         return Ok(RichSuggestions {
@@ -389,8 +503,9 @@ pub async fn search_suggestions_rich(query: String) -> Result<RichSuggestions, S
             items: vec![],
         });
     }
+    let auth = ytm_auth_headers(&app);
     tauri::async_runtime::spawn_blocking(move || {
-        let payload = request("music/get_search_suggestions", json!({"input":query}))?;
+        let payload = request_hl_authed("music/get_search_suggestions", json!({"input":query}), "en", auth.as_ref())?;
         let mut queries = Vec::new();
         visit(&payload, "searchSuggestionRenderer", &mut |row| {
             let text = runs(&row["suggestion"]);
@@ -446,6 +561,203 @@ pub async fn browse_explore_section(section: String) -> Result<Vec<Shelf>, Strin
     tauri::async_runtime::spawn_blocking(move || {
         let j = request("browse", json!({"browseId": browse_id}))?;
         Ok(home_shelves(&j))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchPageResult {
+    pub top_result: Option<Item>,
+    pub songs: Vec<Item>,
+    pub videos: Vec<Item>,
+    pub albums: Vec<Item>,
+    pub artists: Vec<Item>,
+    pub playlists: Vec<Item>,
+    pub podcasts: Vec<Item>,
+    pub did_you_mean: Option<String>,
+    pub continuation: Option<String>,
+    pub items: Vec<Item>,
+}
+
+fn find_search_continuation(root: &Value) -> Option<String> {
+    let mut found = None;
+    visit(root, "nextContinuationData", &mut |d| {
+        if found.is_none() {
+            if let Some(tok) = d["continuation"].as_str().filter(|s| !s.is_empty()) {
+                found = Some(tok.to_owned());
+            }
+        }
+    });
+    if found.is_some() {
+        return found;
+    }
+    visit(root, "continuationCommand", &mut |c| {
+        if found.is_none() {
+            if let Some(tok) = c["token"].as_str().filter(|s| !s.is_empty()) {
+                found = Some(tok.to_owned());
+            }
+        }
+    });
+    found
+}
+
+fn find_did_you_mean(root: &Value) -> Option<String> {
+    let mut corrected = None;
+    for key in ["didYouMeanRenderer", "showingResultsForRenderer"] {
+        visit(root, key, &mut |r| {
+            if corrected.is_none() {
+                let q = find_text(&r["correctedQueryEndpoint"], "query")
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        let t = runs(&r["correctedQuery"]);
+                        if t.is_empty() { None } else { Some(t) }
+                    });
+                if let Some(val) = q.filter(|s| !s.trim().is_empty()) {
+                    corrected = Some(val.trim().to_owned());
+                }
+            }
+        });
+    }
+    corrected
+}
+
+#[tauri::command]
+pub async fn search_unified(
+    app: tauri::AppHandle,
+    query: String,
+    kind: Option<String>,
+    continuation: Option<String>,
+    hl: Option<String>,
+) -> Result<SearchPageResult, String> {
+    let q = query.trim().to_owned();
+    let cont = continuation.filter(|s| !s.trim().is_empty());
+    if cont.is_none() && (q.is_empty() || q.chars().count() > 200) {
+        return Err("无效的查询".into());
+    }
+    let k = kind.unwrap_or_else(|| "all".into());
+    let lang = hl.unwrap_or_else(|| "zh-CN".into());
+    let auth = ytm_auth_headers(&app);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = SearchPageResult::default();
+        if let Some(token) = cont {
+            let j = request_hl_authed("search", json!({"continuation": token}), &lang, auth.as_ref())?;
+            let mut seen = HashSet::new();
+            for shelf_key in ["musicShelfContinuation", "musicShelfRenderer"] {
+                visit(&j, shelf_key, &mut |s| {
+                    for mut item in items(&s["contents"]) {
+                        if !item.id.is_empty() && seen.insert(item.id.clone()) {
+                            if k == "video" {
+                                item.kind = "video".into();
+                            } else if k == "song" {
+                                item.kind = "song".into();
+                            }
+                            out.items.push(item);
+                        }
+                    }
+                });
+            }
+            out.continuation = find_search_continuation(&j);
+            return Ok(out);
+        }
+
+        if k == "all" {
+            let j = request_hl_authed("search", json!({"query": &q}), &lang, auth.as_ref())?;
+            out.did_you_mean = find_did_you_mean(&j);
+            let mut seen_song = HashSet::new();
+            let mut seen_video = HashSet::new();
+            let mut seen_album = HashSet::new();
+            let mut seen_artist = HashSet::new();
+            let mut seen_pl = HashSet::new();
+            let mut seen_pod = HashSet::new();
+
+            // 1. Parse official Top Result (musicCardShelfRenderer)
+            visit(&j, "musicCardShelfRenderer", &mut |card_shelf| {
+                if out.top_result.is_none() {
+                    let wrapped = json!({ "musicCardShelfRenderer": card_shelf });
+                    if let Some(top) = card(&wrapped) {
+                        out.top_result = Some(top);
+                    }
+                }
+                for sub in items(&card_shelf["contents"]) {
+                    if !sub.id.is_empty() {
+                        match sub.kind {
+                            "song" if seen_song.insert(sub.id.clone()) => out.songs.push(sub),
+                            "video" if seen_video.insert(sub.id.clone()) => out.videos.push(sub),
+                            "album" if seen_album.insert(sub.id.clone()) => out.albums.push(sub),
+                            "artist" if seen_artist.insert(sub.id.clone()) => out.artists.push(sub),
+                            "playlist" if seen_pl.insert(sub.id.clone()) => out.playlists.push(sub),
+                            _ => {}
+                        }
+                    }
+                }
+            });
+
+            // 2. Parse categorized musicShelfRenderers
+            visit(&j, "musicShelfRenderer", &mut |s| {
+                let heading = runs(&s["title"]).to_lowercase();
+                let shelf_items = items(&s["contents"]);
+                for mut item in shelf_items {
+                    if item.id.is_empty() {
+                        continue;
+                    }
+                    let is_pod_shelf = heading.contains("podcast") || heading.contains("播客") || heading.contains("episode") || heading.contains("单集");
+                    if is_pod_shelf {
+                        if seen_pod.insert(item.id.clone()) {
+                            out.podcasts.push(item);
+                        }
+                        continue;
+                    }
+                    let is_vid_shelf = heading.contains("video") || heading.contains("影片") || heading.contains("视频");
+                    if is_vid_shelf {
+                        item.kind = "video".into();
+                        if seen_video.insert(item.id.clone()) {
+                            out.videos.push(item);
+                        }
+                        continue;
+                    }
+                    match item.kind {
+                        "song" if seen_song.insert(item.id.clone()) => out.songs.push(item),
+                        "video" if seen_video.insert(item.id.clone()) => out.videos.push(item),
+                        "album" if seen_album.insert(item.id.clone()) => out.albums.push(item),
+                        "artist" if seen_artist.insert(item.id.clone()) => out.artists.push(item),
+                        "playlist" if seen_pl.insert(item.id.clone()) => out.playlists.push(item),
+                        _ => {}
+                    }
+                }
+            });
+            out.continuation = find_search_continuation(&j);
+            return Ok(out);
+        }
+
+        let params = match k.as_str() {
+            "song" => "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D",
+            "video" => "EgWKAQIQAWoKEAkQChAFEAMQBA%3D%3D",
+            "album" => "EgWKAQIYAWoKEAkQChAFEAMQBA%3D%3D",
+            "artist" => "EgWKAQIgAWoKEAkQChAFEAMQBA%3D%3D",
+            "playlist" => "EgeKAQQoAEABagoQAxAEEAoQCRAF",
+            "podcast" => "EgWKAQJQAWoKEAkQChAFEAMQBA%3D%3D",
+            _ => return Err("未知的搜索分类".into()),
+        };
+        let j = request_hl_authed("search", json!({"query": &q, "params": params}), &lang, auth.as_ref())?;
+        out.did_you_mean = find_did_you_mean(&j);
+        let mut seen = HashSet::new();
+        visit(&j, "musicShelfRenderer", &mut |s| {
+            for mut item in items(&s["contents"]) {
+                if !item.id.is_empty() && seen.insert(item.id.clone()) {
+                    if k == "video" {
+                        item.kind = "video".into();
+                    } else if k == "song" {
+                        item.kind = "song".into();
+                    }
+                    out.items.push(item);
+                }
+            }
+        });
+        out.continuation = find_search_continuation(&j);
+        Ok(out)
     })
     .await
     .map_err(|e| e.to_string())?

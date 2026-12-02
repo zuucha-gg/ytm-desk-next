@@ -535,6 +535,20 @@ button.setting-row:hover:enabled { background: var(--hover); }
 .rich-suggestions .sug-meta small { font-size: 11px; color: var(--muted); }
 .rich-suggestions .sug-divider { height: 1px; background: var(--border); margin: 5px 8px; }
 .rich-suggestions .sug-footer { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 4px; }
+.rich-suggestions .sug-history-head { display: flex; align-items: center; justify-content: space-between; padding: 5px 12px 3px; font-size: 11px; color: var(--muted); }
+.rich-suggestions .sug-history-head button { width: auto; padding: 2px 8px; font-size: 11px; color: var(--muted); border-radius: 6px; }
+.rich-suggestions .sug-history-head button:hover { color: var(--ink); background: var(--hover); }
+.rich-suggestions .sug-history-row { display: flex; align-items: center; gap: 2px; }
+.rich-suggestions .sug-history-row .sug-history-main { flex: 1; min-width: 0; }
+.rich-suggestions .sug-history-row .sug-history-main span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rich-suggestions .sug-history-row .sug-del { width: 28px; height: 28px; padding: 0; justify-content: center; flex: 0 0 auto; opacity: 0.55; border-radius: 7px; }
+.rich-suggestions .sug-history-row:hover .sug-del { opacity: 1; }
+.search-scope-row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+.search-scope-row .scope-pill { font-size: 12px; padding: 4px 11px; opacity: 0.85; }
+.search-scope-row .scope-pill.active { opacity: 1; }
+.search-dym-bar { display: flex; align-items: center; gap: 6px; padding: 6px 12px; margin-bottom: 10px; border-radius: 10px; background: color-mix(in srgb, var(--accent) 12%, var(--card)); font-size: 13px; color: var(--muted); }
+.search-more-row { display: flex; justify-content: center; padding: 14px 0 8px; }
+.update-preview-tag { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 24%, transparent); color: var(--accent); letter-spacing: 0.04em; }
 
 .search-pane { height: 100%; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; }
 .search-pane .tracks { overflow-y: visible; }

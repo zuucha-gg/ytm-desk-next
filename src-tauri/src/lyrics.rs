@@ -729,7 +729,19 @@ pub(crate) fn artist_name(detail: &str) -> &str {
 }
 
 pub(crate) fn clean_song_title(raw: &str) -> String {
-    let mut s = raw
+    // If formatted as "(原曲名) - 英文/中文曲名", use the original title for accurate lyrics search.
+    let trimmed = raw.trim();
+    let base = if trimmed.starts_with('(') {
+        if let Some(sep) = trimmed.find(") - ") {
+            let orig = trimmed[1..sep].trim();
+            if !orig.is_empty() { orig } else { trimmed }
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let mut s = base
         .replace("&amp;", "&")
         .replace("&nbsp;", " ")
         .replace("&#x20;", " ");

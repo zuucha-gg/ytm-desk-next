@@ -30,10 +30,14 @@
   let copied = $state(false);
   let checkingUpdate = $state(false);
   let installingUpdate = $state(false);
+  let includePreview = $state((() => {
+    try { return localStorage.getItem('ytm-include-prerelease-updates') === '1'; } catch { return false; }
+  })());
   let updateResult = $state<{
     currentVersion: string;
     latestVersion: string;
     hasUpdate: boolean;
+    isPrerelease?: boolean;
     releaseUrl: string;
     downloadUrl?: string;
     notes: string;
@@ -42,12 +46,19 @@
   let updateInstallMsg = $state('');
   const ver = $derived(version || '1.1.0');
 
+  function toggleIncludePreview(next: boolean) {
+    includePreview = next;
+    try { localStorage.setItem('ytm-include-prerelease-updates', next ? '1' : '0'); } catch {}
+    window.dispatchEvent(new CustomEvent('ytm-update-channel-changed', { detail: next }));
+    void handleCheckUpdate();
+  }
+
   async function handleCheckUpdate() {
     checkingUpdate = true;
     updateError = '';
     updateInstallMsg = '';
     try {
-      updateResult = await invoke('check_app_update');
+      updateResult = await invoke('check_app_update', { includePrerelease: includePreview });
     } catch (e) {
       updateError = String(e);
     } finally {
@@ -478,6 +489,17 @@
 
     <div class="about-row">
       <div class="row-text">
+        <strong>{t('检查预览版更新 (Preview)')}</strong>
+        <small>{t('开启后可检测并一键安装 GitHub Pre-release 预览版（含最新实验特性与修复）。')}</small>
+      </div>
+      <label class="switch">
+        <input type="checkbox" checked={includePreview} onchange={e => toggleIncludePreview((e.currentTarget as HTMLInputElement).checked)} />
+        <span></span>
+      </label>
+    </div>
+
+    <div class="about-row">
+      <div class="row-text">
         <strong>{t('检查应用更新')}</strong>
         <small>
           {#if updateInstallMsg}
@@ -486,7 +508,7 @@
             {t(`检查失败：${updateError}`)}
           {:else if updateResult}
             {#if updateResult.hasUpdate}
-              {t(`发现新版本 v${updateResult.latestVersion}（当前 v${updateResult.currentVersion}）`)}
+              {t(`发现${updateResult.isPrerelease ? '预览版' : '新版本'} v${updateResult.latestVersion}（当前 v${updateResult.currentVersion}）`)}
               {#if updateResult.releaseUrl}
                 · <a href={updateResult.releaseUrl} target="_blank" rel="noreferrer">{t('前往下载发布页')}</a>
               {/if}
@@ -586,19 +608,13 @@
     font-size: 16px;
     color: var(--ink);
   }
-  .ver-pill,
-  .build-tag {
+  .ver-pill {
     font-size: 11px;
     font-weight: 600;
     padding: 2px 8px;
     border-radius: 999px;
     background: color-mix(in srgb, var(--accent) 20%, transparent);
     color: var(--accent);
-  }
-  .build-tag {
-    background: var(--card);
-    color: var(--muted);
-    border: 1px solid var(--border);
   }
   .app-meta small {
     display: block;

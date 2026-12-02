@@ -767,3 +767,259 @@ pub(crate) async fn lookup_song(id: String) -> Song {
 pub(crate) async fn resolve_song_meta(id: String) -> Song {
     lookup_song(id).await
 }
+
+static ORIG_TITLE_CACHE: std::sync::OnceLock<Mutex<HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+static ORIG_CACHE_LOADED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn orig_cache_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_local_data_dir()
+        .ok()
+        .map(|d| d.join("original-titles.json"))
+}
+
+fn ensure_orig_cache(app: &AppHandle) -> &'static Mutex<HashMap<String, String>> {
+    let cell = ORIG_TITLE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if !ORIG_CACHE_LOADED.swap(true, Ordering::AcqRel) {
+        if let Some(path) = orig_cache_path(app) {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
+                    if let Ok(mut guard) = cell.lock() {
+                        guard.extend(map);
+                    }
+                }
+            }
+        }
+    }
+    cell
+}
+
+fn persist_orig_cache(app: &AppHandle, cache: &HashMap<String, String>) {
+    if let Some(path) = orig_cache_path(app) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // Keep cache bounded cleanly at ~4000 entries
+        if cache.len() <= 4000 {
+            if let Ok(body) = serde_json::to_string(cache) {
+                let _ = std::fs::write(path, body);
+            }
+        }
+    }
+}
+
+fn norm_title_cmp(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn clean_oembed_title(raw: &str, artist: &str) -> String {
+    let mut s = raw
+        .replace("&amp;", "&")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&nbsp;", " ")
+        .trim()
+        .to_owned();
+    let artist_clean = crate::lyrics::clean_song_artist(artist);
+    if !artist_clean.is_empty() {
+        for sep in [" - ", " / ", " – ", " — "] {
+            let prefix = format!("{artist_clean}{sep}");
+            if s.to_lowercase().starts_with(&prefix.to_lowercase()) {
+                let rest = s[prefix.len()..].trim();
+                if !rest.is_empty() {
+                    s = rest.to_owned();
+                    break;
+                }
+            }
+        }
+    }
+    // Strip trailing MV/Official bracket tags without touching real musical version tags like (MyGO!!!!! ver.)
+    crate::lyrics::clean_song_title(&s)
+}
+
+pub(crate) fn format_bilingual_title(original: &str, localized: &str, artist: &str) -> String {
+    let loc = localized.trim();
+    if loc.is_empty() {
+        return original.trim().to_owned();
+    }
+    // Already formatted as (orig) - localized
+    if loc.starts_with('(') && loc.contains(") - ") {
+        return loc.to_owned();
+    }
+    let orig = clean_oembed_title(original, artist);
+    if orig.is_empty() {
+        return loc.to_owned();
+    }
+    let n_orig = norm_title_cmp(&orig);
+    let n_loc = norm_title_cmp(loc);
+    if n_orig.is_empty() || n_orig == n_loc {
+        return loc.to_owned();
+    }
+    // Avoid duplicating when one is purely an extended MV caption of the same script
+    let orig_non_ascii = orig.chars().any(|c| !c.is_ascii());
+    let loc_non_ascii = loc.chars().any(|c| !c.is_ascii());
+    if orig_non_ascii == loc_non_ascii && (n_orig.contains(&n_loc) || n_loc.contains(&n_orig)) {
+        return loc.to_owned();
+    }
+    format!("({orig}) - {loc}")
+}
+
+fn fetch_oembed_title_sync(id: &str) -> Option<(String, String)> {
+    let mut builder = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(3)));
+    if let Some(proxy_url) = crate::settings_tools::current_proxy() {
+        if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
+            builder = builder.proxy(Some(proxy));
+        }
+    }
+    let agent: ureq::Agent = builder.build().into();
+    let url = format!(
+        "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={id}&format=json"
+    );
+    let metadata = agent
+        .get(&url)
+        .call()
+        .ok()
+        .and_then(|mut r| {
+            r.body_mut()
+                .with_config()
+                .limit(16_384)
+                .read_json::<Value>()
+                .ok()
+        })?;
+    let title = metadata["title"].as_str()?.trim();
+    if title.is_empty() || title == id {
+        return None;
+    }
+    let author = metadata["author_name"].as_str().unwrap_or("").trim();
+    Some((title.to_owned(), author.to_owned()))
+}
+
+pub(crate) fn apply_cached_bilingual_title(app: &AppHandle, song: &mut Song) -> bool {
+    if !valid_id(&song.id) {
+        return true;
+    }
+    let cell = ensure_orig_cache(app);
+    if let Ok(guard) = cell.lock() {
+        if let Some(orig) = guard.get(&song.id) {
+            if !orig.is_empty() {
+                song.title = format_bilingual_title(orig, &song.title, &song.detail);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn spawn_title_enrichment(
+    app: AppHandle,
+    playback: Playback,
+    songs: Vec<Song>,
+) {
+    if songs.is_empty() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let cell = ensure_orig_cache(&app);
+        let mut updated_cache = false;
+        for song in songs.into_iter().take(16) {
+            if !valid_id(&song.id) {
+                continue;
+            }
+            let cached = cell.lock().ok().and_then(|g| g.get(&song.id).cloned());
+            let orig = match cached {
+                Some(v) => v,
+                None => {
+                    let id_clone = song.id.clone();
+                    let fetched = tauri::async_runtime::spawn_blocking(move || {
+                        fetch_oembed_title_sync(&id_clone)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    match fetched {
+                        Some((t, _)) => {
+                            if let Ok(mut g) = cell.lock() {
+                                g.insert(song.id.clone(), t.clone());
+                                updated_cache = true;
+                            }
+                            t
+                        }
+                        None => continue,
+                    }
+                }
+            };
+            let formatted = format_bilingual_title(&orig, &song.title, &song.detail);
+            if formatted != song.title {
+                let _ = playback
+                    .request(Command::UpdateSongTitle(song.id.clone(), formatted))
+                    .await;
+            }
+        }
+        if updated_cache {
+            if let Ok(g) = cell.lock() {
+                persist_orig_cache(&app, &g);
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub(crate) async fn resolve_original_titles(
+    app: AppHandle,
+    songs: Vec<Song>,
+) -> HashMap<String, String> {
+    let cell = ensure_orig_cache(&app);
+    let mut out = HashMap::new();
+    let mut missing = Vec::new();
+    {
+        if let Ok(guard) = cell.lock() {
+            for song in songs.into_iter().take(20) {
+                if !valid_id(&song.id) {
+                    continue;
+                }
+                if let Some(orig) = guard.get(&song.id) {
+                    let formatted = format_bilingual_title(orig, &song.title, &song.detail);
+                    if formatted != song.title {
+                        out.insert(song.id, formatted);
+                    }
+                } else {
+                    missing.push(song);
+                }
+            }
+        }
+    }
+    if missing.is_empty() {
+        return out;
+    }
+    let mut handles = Vec::new();
+    for song in missing.into_iter().take(12) {
+        handles.push(tauri::async_runtime::spawn_blocking(move || {
+            let fetched = fetch_oembed_title_sync(&song.id);
+            (song, fetched)
+        }));
+    }
+    let mut changed = false;
+    for h in handles {
+        if let Ok((song, Some((orig, _)))) = h.await {
+            if let Ok(mut guard) = cell.lock() {
+                guard.insert(song.id.clone(), orig.clone());
+                changed = true;
+            }
+            let formatted = format_bilingual_title(&orig, &song.title, &song.detail);
+            if formatted != song.title {
+                out.insert(song.id, formatted);
+            }
+        }
+    }
+    if changed {
+        if let Ok(guard) = cell.lock() {
+            persist_orig_cache(&app, &guard);
+        }
+    }
+    out
+}

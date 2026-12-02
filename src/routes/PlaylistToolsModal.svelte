@@ -48,9 +48,15 @@
   let importError = $state('');
 
   // Doctor state
-  let selectedPlaylistId = $state(localPlaylists[0]?.id ?? '');
+  let selectedPlaylistId = $state('');
   let diagReport = $state<{ duplicateIndices: number[]; invalidIndices: number[]; cleanCount: number } | null>(null);
   let healing = $state(false);
+
+  $effect(() => {
+    if (!selectedPlaylistId && localPlaylists.length) {
+      selectedPlaylistId = localPlaylists[0].id;
+    }
+  });
 
   const activePlaylist = $derived(localPlaylists.find(p => p.id === selectedPlaylistId) ?? localPlaylists[0]);
 
@@ -163,7 +169,7 @@
 </script>
 
 <div class="pt-backdrop" role="presentation" onclick={onclose}>
-  <div class="pt-modal" role="dialog" aria-modal="true" aria-label={t('歌单工具箱')} onclick={e => e.stopPropagation()}>
+  <div class="pt-modal" role="dialog" aria-modal="true" tabindex="-1" aria-label={t('歌单工具箱')} onclick={e => e.stopPropagation()} onkeydown={e => { if (e.key === 'Escape') onclose(); }}>
     <header class="pt-head">
       <div class="pt-tabs">
         <button type="button" class="pt-tab" class:active={tab === 'import'} onclick={() => (tab = 'import')}>
