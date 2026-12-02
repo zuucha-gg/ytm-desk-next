@@ -454,6 +454,54 @@
   let sidebarDragging = $state(false);
   let contextRequest = $state<ContextMenuRequest | null>(null);
   let contextLyricsSong = $state<Song | null>(null);
+  type UpdateBannerInfo = {
+    currentVersion: string;
+    latestVersion: string;
+    hasUpdate: boolean;
+    releaseUrl: string;
+    downloadUrl: string;
+    notes: string;
+  };
+  let availableUpdate = $state<UpdateBannerInfo | null>(null);
+  let updateInstalling = $state(false);
+
+  async function checkAppUpdateSilently() {
+    if (!isTauri()) return;
+    try {
+      const res = await invoke<UpdateBannerInfo>('check_app_update');
+      if (!res?.hasUpdate || !res.latestVersion) return;
+      let skipped = '';
+      try { skipped = localStorage.getItem('ytm-skipped-update-version') ?? ''; } catch {}
+      if (skipped === res.latestVersion) return;
+      availableUpdate = res;
+    } catch {}
+  }
+
+  async function installAvailableUpdate() {
+    const info = availableUpdate;
+    if (!info || updateInstalling) return;
+    if (!info.downloadUrl) {
+      if (info.releaseUrl) void invoke('open_external_url', { url: info.releaseUrl }).catch(() => {});
+      availableUpdate = null;
+      return;
+    }
+    updateInstalling = true;
+    try {
+      const msg = await invoke<string>('download_and_install_update', { url: info.downloadUrl });
+      showToast(msg);
+    } catch (reason) {
+      showToast(String(reason));
+    } finally {
+      updateInstalling = false;
+    }
+  }
+
+  function skipAvailableUpdate() {
+    if (availableUpdate?.latestVersion) {
+      try { localStorage.setItem('ytm-skipped-update-version', availableUpdate.latestVersion); } catch {}
+    }
+    availableUpdate = null;
+  }
 
   async function resolveCollectionItems(item: ContextMenuItem, preloaded?: ContextMenuItem[]): Promise<Song[]> {
     if (preloaded?.length) return preloaded as Song[];
@@ -666,6 +714,7 @@
     void listen<{ key: string; lines: LyricLine[]; sources: string[]; note: string }>('lyrics-enrich-progress', ev => {
       const p = ev.payload;
       if (!p?.key || !Array.isArray(p.lines) || !p.lines.length) return;
+      if (p.key !== enrichmentKey) return;
       enrichedMap = {
         ...enrichedMap,
         [p.key]: { lines: p.lines, note: p.note || '', error: '' },
@@ -913,10 +962,19 @@
     }
     lastPlaybackCheck = now;
     if (next.playing) { lastPlayed = song?.id ?? null; autoAttempted = ''; }
+    if (!sameTrack) {
+      onlineLyrics = [];
+      onlineLyricsOwner = '';
+      legacyLyrics = [];
+      legacyLyricsOwner = '';
+      manualLyric = null;
+      manualLyricOwner = '';
+      lyricIndex = -1;
+    }
     if (!sameTrack || restarted || next.lyrics.length !== localLyrics.length) localLyrics = next.lyrics;
     if (next.position !== playback.position || next.playing !== playback.playing || next.speed !== playback.speed || !sameTrack || restarted) {
       const old = lyricClock;
-      const expected = old.position + Math.min(.4, (now - old.at) / 1000) * old.rate;
+      const expected = old.position + Math.min(2.5, Math.max(0, (now - old.at) / 1000)) * old.rate;
       const drift = next.position - expected;
       const steady = sameTrack && !restarted && next.speed === playback.speed && old.advancing && next.playing &&
         next.position >= playback.position && Math.abs(drift) < .35;
@@ -1335,8 +1393,11 @@
   });
 
   let onlineLyrics = $state<LyricVersion[]>([]);
+  let onlineLyricsOwner = $state('');
   let legacyLyrics = $state<LyricVersion[]>([]);
+  let legacyLyricsOwner = $state('');
   let manualLyric = $state<LyricVersion | null>(null);
+  let manualLyricOwner = $state('');
   let lyricSettings = $state(readLyricSettings());
   const onlineLyricProviders = $derived(enabledOnlineProviders(lyricSettings));
   const legacyLyricEnabled = $derived(!lyricSettings.disabled.includes('legacy'));
@@ -1498,24 +1559,30 @@
   let lyricFrame = $state(0);
   const lyricVersions = $derived.by(() => {
     const seen = new Set<string>();
-    const combined = [...legacyLyrics, ...onlineLyrics].filter(r => {
+    const activeLegacy = currentSongId && legacyLyricsOwner === currentSongId ? legacyLyrics : [];
+    const activeOnline = currentSongId && onlineLyricsOwner === currentSongId ? onlineLyrics : [];
+    const activeManual = currentSongId && manualLyric && manualLyricOwner === currentSongId ? manualLyric : null;
+    const combined = [...activeLegacy, ...activeOnline].filter(r => {
       if (!r?.id || seen.has(r.id)) return false;
       seen.add(r.id);
       return true;
     });
     const rows = sortLyrics(combined, lyricSettings);
-    const merged = manualLyric ? [manualLyric, ...rows.filter(r => r.id !== manualLyric!.id)] : rows;
+    const merged = activeManual ? [activeManual, ...rows.filter(r => r.id !== activeManual.id)] : rows;
     return localLyrics.length ? [{id:'local', name:'本地 LRC', synced:true, lines:localLyrics}, ...merged.filter(r => r.id !== 'local')] : merged;
   });
   const baseLyricVersion = $derived(lyricVersions.find(version => version.id === lyricSelection) ?? lyricVersions[0]);
 
   let enrichmentNonce = $state(0);
   let enrichedMap = $state<Record<string, { lines: LyricLine[]; note: string; error: string }>>({});
-  const enrichmentKey = $derived(
-    baseLyricVersion && (lyricSettings.translation || lyricSettings.romanization)
-      ? `${currentSongId || current}::${baseLyricVersion.id}::${lyricSettings.translation}::${lyricSettings.romanization}::${enrichmentNonce}`
-      : ''
-  );
+  const enrichmentKey = $derived.by(() => {
+    if (!baseLyricVersion || !baseLyricVersion.lines.length || (!lyricSettings.translation && !lyricSettings.romanization)) {
+      return '';
+    }
+    const first = baseLyricVersion.lines[0]?.text?.trim().slice(0, 16) ?? '';
+    const last = baseLyricVersion.lines[baseLyricVersion.lines.length - 1]?.text?.trim().slice(0, 16) ?? '';
+    return `${currentSongId || current}::${baseLyricVersion.id}::${baseLyricVersion.lines.length}:${first}:${last}::${lyricSettings.translation}::${lyricSettings.romanization}::${enrichmentNonce}`;
+  });
   const currentEnrichment = $derived(enrichmentKey ? enrichedMap[enrichmentKey] : undefined);
   const lyricVersion = $derived(
     baseLyricVersion
@@ -1527,15 +1594,20 @@
   $effect(() => {
     const id = currentSongId;
     manualLyric = null;
+    manualLyricOwner = '';
     if (!id) return;
     try {
       const saved = JSON.parse(localStorage.getItem('manual-lyric:' + id) ?? 'null');
-      if (saved?.id && Array.isArray(saved.lines)) manualLyric = saved;
+      if (saved?.id && Array.isArray(saved.lines)) {
+        manualLyric = saved;
+        manualLyricOwner = id;
+      }
     } catch {}
   });
 
   function bindManualLyric(v: LyricVersion) {
     manualLyric = v;
+    manualLyricOwner = currentSongId;
     if (currentSongId) {
       try { localStorage.setItem('manual-lyric:' + currentSongId, JSON.stringify(v)); } catch {}
     }
@@ -1572,6 +1644,7 @@
 
   function clearManualLyric() {
     manualLyric = null;
+    manualLyricOwner = '';
     if (currentSongId) {
       try { localStorage.removeItem('manual-lyric:' + currentSongId); } catch {}
     }
@@ -1737,13 +1810,14 @@
     const artist = song?.detail ?? '';
     const v = lyricVersion;
     const clock = lyricClock;
-    const pos = Math.max(0, clock.position - lyricOffset);
+    const elapsed = clock.advancing ? Math.min(3.0, Math.max(0, (performance.now() - clock.at) / 1000)) : 0;
+    const pos = Math.max(0, clock.position + elapsed * clock.rate - lyricOffset);
     void invoke('overlay_sync', {
       payload: {
         title,
         artist,
         playing: currentlyPlaying,
-        rate: playback.audioEffects?.speed ?? 1,
+        rate: clock.rate,
         position: pos,
         offset: lyricOffset,
         synced: !!v?.synced,
@@ -1823,10 +1897,14 @@
   $effect(() => {
     const id = currentSongId;
     legacyLyrics = [];
+    legacyLyricsOwner = '';
     if (!id || !legacyLyricEnabled) return;
     let active = true;
     void invoke<LyricVersion[]>('legacy_lyrics', {id}).then(rows => {
-      if (active) legacyLyrics = rows;
+      if (active && currentSongId === id) {
+        legacyLyrics = rows;
+        legacyLyricsOwner = id;
+      }
     }).catch(() => {});
     return () => { active = false; };
   });
@@ -1846,9 +1924,11 @@
       onlineLyricsSongId = id;
       lastLyricsFetchKey = '';
       onlineLyrics = cached?.rows ?? [];
+      onlineLyricsOwner = cached?.rows?.length ? id : '';
       autoRecoveredLyricsFor = '';
-    } else if (cached?.rows?.length && !onlineLyrics.length) {
+    } else if (cached?.rows?.length && (!onlineLyrics.length || onlineLyricsOwner !== id)) {
       onlineLyrics = cached.rows;
+      onlineLyricsOwner = id;
     }
     const force = refreshNonce !== lastHandledRefreshNonce;
     if (!id || !providers.length || (!force && freshLyrics(cached, providers))) {
@@ -1863,13 +1943,16 @@
     let active = true;
     lyricsLoading = true;
     void fetchLyrics(song, untrack(() => duration || null), providers, force).then(rows => {
-      if (active && currentSongId === id && rows.length) onlineLyrics = rows;
+      if (active && currentSongId === id && rows.length) {
+        onlineLyrics = rows;
+        onlineLyricsOwner = id;
+      }
     }).catch(() => {}).finally(() => { if (active) lyricsLoading = false; });
     return () => { active = false; };
   });
 
   $effect(() => {
-    if (!lyricsVisible || !currentSongId || lyricsLoading || lyricVersions.length || !onlineLyricProviders.length) return;
+    if (!(lyricsVisible || overlayEnabled) || !currentSongId || lyricsLoading || lyricVersions.length || !onlineLyricProviders.length) return;
     if (autoRecoveredLyricsFor === currentSongId) return;
     autoRecoveredLyricsFor = currentSongId;
     lyricRefreshNonce += 1;
@@ -2185,11 +2268,16 @@
       }
     })().catch(reason=>error=String(reason));
     let polling = false;
+    let refreshQueued = false;
     let closed = false;
-    async function refresh() {
+    async function refresh(force = false) {
       const hidden = document.hidden || windowBackground;
       const needsBgPoll = overlayEnabled || nowWidgetEnabled || autoplay || discordEnabled;
-      if (busy || polling || (hidden && !needsBgPoll)) return;
+      if (busy || (!force && hidden && !needsBgPoll)) return;
+      if (polling) {
+        if (force) refreshQueued = true;
+        return;
+      }
       const started = revision;
       polling = true;
       try {
@@ -2199,6 +2287,10 @@
         if (!closed) error = String(reason);
       } finally {
         polling = false;
+        if (refreshQueued && !closed) {
+          refreshQueued = false;
+          void refresh(true);
+        }
       }
     }
     try {
@@ -2255,8 +2347,8 @@
         return;
       }
       const delayMs = hidden
-        ? (needsFloating ? 800 : 5000)
-        : (playback.playing ? 300 : 1000);
+        ? (needsFloating ? 400 : 5000)
+        : (playback.playing ? (needsFloating ? 250 : 300) : 1000);
       timer = window.setTimeout(async () => {
         await refresh();
         scheduleRefresh();
@@ -2279,6 +2371,7 @@
     };
     document.addEventListener('visibilitychange', onVis);
     let unlistenPower: (() => void) | undefined;
+    let unlistenLtSync: (() => void) | undefined;
     if (isTauri()) {
       void listen<{ background?: boolean }>('window-power-mode', event => {
         const bg = !!event.payload?.background;
@@ -2287,13 +2380,28 @@
           wakeIfActive();
         }
       }).then(fn => { unlistenPower = fn; });
+      void listen('lt-playback-synced', () => {
+        if (closed) return;
+        void refresh(true).then(() => {
+          if (!timer && !closed) scheduleRefresh();
+        });
+      }).then(fn => { unlistenLtSync = fn; });
     }
     void refresh().then(scheduleRefresh);
+    const updateInitTimer = window.setTimeout(() => {
+      if (!closed) void checkAppUpdateSilently();
+    }, 4000);
+    const updatePollTimer = window.setInterval(() => {
+      if (!closed && !document.hidden) void checkAppUpdateSilently();
+    }, 4 * 60 * 60 * 1000);
     return () => {
       closed = true;
       window.clearTimeout(timer);
+      window.clearTimeout(updateInitTimer);
+      window.clearInterval(updatePollTimer);
       document.removeEventListener('visibilitychange', onVis);
       unlistenPower?.();
+      unlistenLtSync?.();
       query.removeEventListener('change',scheme);
     };
   });
@@ -3672,6 +3780,29 @@
       {/if}
     </div>
   </footer>
+  {#if availableUpdate}
+    <aside class="update-banner" role="dialog" aria-label={t('发现新版本')}>
+      <div class="update-banner-head">
+        <strong>{t('发现新版本')} v{availableUpdate.latestVersion}</strong>
+        <span class="update-banner-ver">v{availableUpdate.currentVersion} → v{availableUpdate.latestVersion}</span>
+        <button class="icon" aria-label={t('稍后')} disabled={updateInstalling} onclick={() => (availableUpdate = null)}><X size={15}/></button>
+      </div>
+      {#if availableUpdate.notes}
+        <p class="update-banner-notes">{availableUpdate.notes}</p>
+      {/if}
+      <div class="update-banner-actions">
+        <button class="pill primary" disabled={updateInstalling} onclick={() => void installAvailableUpdate()}>
+          {updateInstalling ? t('正在下载安装…') : t('立即下载更新')}
+        </button>
+        {#if availableUpdate.releaseUrl}
+          <button class="pill" disabled={updateInstalling} onclick={() => {
+            if (availableUpdate?.releaseUrl) void invoke('open_external_url', { url: availableUpdate.releaseUrl }).catch(() => {});
+          }}>{t('查看详情')}</button>
+        {/if}
+        <button class="pill" disabled={updateInstalling} onclick={skipAvailableUpdate}>{t('跳过此版本')}</button>
+      </div>
+    </aside>
+  {/if}
   {#if toastMessage}
     <div class="toast-pill" role="status">{toastMessage}</div>
   {/if}

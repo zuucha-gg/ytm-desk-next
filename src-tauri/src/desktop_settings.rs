@@ -190,12 +190,22 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn show_window(app: &AppHandle) {
+pub(crate) fn show_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         crate::power_save::set_background_mode(app, false);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        #[cfg(target_os = "windows")]
+        if let Ok(hwnd) = window.hwnd() {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    hwnd.0 as _,
+                    windows_sys::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                );
+                windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd.0 as _);
+            }
+        }
     }
 }
 

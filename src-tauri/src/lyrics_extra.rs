@@ -799,7 +799,12 @@ pub async fn enrich_lyrics(
                 romanization,
                 &cfg.language,
             ) {
-                if cached.len() == lines.len() {
+                if cached.len() == lines.len()
+                    && cached
+                        .iter()
+                        .zip(lines.iter())
+                        .all(|(c, l)| c.text.trim() == l.text.trim())
+                {
                     let missing_r = romanization
                         && cached.iter().any(|l| {
                             needs_romanization(&l.text) && !is_good_romanization(&l.romanization, &l.text)

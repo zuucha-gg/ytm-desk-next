@@ -29,6 +29,7 @@ mod resume;
 mod runtime_deps;
 mod scrobble;
 mod settings_tools;
+mod single_instance;
 mod spectrum;
 mod sponsorblock;
 mod windows_media;
@@ -64,10 +65,15 @@ async fn control_playback(
 }
 
 pub fn run() {
+    let _instance_guard = match single_instance::acquire_or_focus() {
+        Some(guard) => guard,
+        None => return,
+    };
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             use tauri::Manager;
+            single_instance::spawn_wake_listener(app.handle().clone());
             settings_tools::load_proxy(app.handle());
             let cache = catalog::OnlineCache::new(app.handle())?;
             cache.load_engine(app.handle());

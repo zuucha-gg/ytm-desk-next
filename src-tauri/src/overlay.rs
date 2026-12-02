@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs, path::PathBuf, sync::Mutex};
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl,
     WebviewWindowBuilder,
 };
 
@@ -48,6 +48,8 @@ impl Default for OverlayConfig {
 struct SavedPosition {
     x: f64,
     y: f64,
+    #[serde(default)]
+    physical: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -59,13 +61,12 @@ pub struct OverlayStatus {
 
 #[derive(Clone, Copy)]
 pub struct DragState {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
+    px: i32,
+    py: i32,
+    pw: i32,
+    ph: i32,
     cursor_px: i32,
     cursor_py: i32,
-    scale: f64,
 }
 
 pub struct OverlayState {
@@ -143,12 +144,100 @@ fn dimensions(cfg: &OverlayConfig, _editing: bool) -> (f64, f64) {
     }
 }
 
+fn save_physical_pos(app: &AppHandle, px: i32, py: i32) {
+    if px <= -30_000 || py <= -30_000 {
+        return;
+    }
+    if let Ok(file) = data_path(app, "overlay-position.json") {
+        let saved = SavedPosition {
+            x: f64::from(px),
+            y: f64::from(py),
+            physical: true,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&saved) {
+            let _ = crate::resume::write(&file, &bytes);
+        }
+    }
+}
+
+fn load_physical_pos(app: &AppHandle, fallback_scale: f64) -> Option<(i32, i32)> {
+    let saved = data_path(app, "overlay-position.json")
+        .ok()
+        .and_then(|p| fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<SavedPosition>(&b).ok())?;
+    if !saved.x.is_finite() || !saved.y.is_finite() {
+        return None;
+    }
+    let (px, py) = if saved.physical {
+        (saved.x.round() as i32, saved.y.round() as i32)
+    } else {
+        (
+            (saved.x * fallback_scale).round() as i32,
+            (saved.y * fallback_scale).round() as i32,
+        )
+    };
+    if px <= -30_000 || py <= -30_000 {
+        return None;
+    }
+    Some((px, py))
+}
+
+fn virtual_desktop_bounds_px(
+    app: &AppHandle,
+    win: Option<&tauri::WebviewWindow>,
+) -> Option<(i32, i32, i32, i32)> {
+    if let Ok(monitors) = app.available_monitors() {
+        if !monitors.is_empty() {
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            for m in monitors {
+                let p = m.position();
+                let s = m.size();
+                min_x = min_x.min(p.x);
+                min_y = min_y.min(p.y);
+                max_x = max_x.max(p.x + s.width as i32);
+                max_y = max_y.max(p.y + s.height as i32);
+            }
+            if min_x < max_x && min_y < max_y {
+                return Some((min_x, min_y, max_x, max_y));
+            }
+        }
+    }
+    let m = win
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten())?;
+    let p = m.position();
+    let s = m.size();
+    Some((p.x, p.y, p.x + s.width as i32, p.y + s.height as i32))
+}
+
+fn clamp_to_desktop_px(
+    app: &AppHandle,
+    win: Option<&tauri::WebviewWindow>,
+    x: i32,
+    y: i32,
+    w_px: i32,
+    h_px: i32,
+    scale: f64,
+) -> (i32, i32) {
+    let Some((min_x, min_y, max_x, max_y)) = virtual_desktop_bounds_px(app, win) else {
+        return (x, y);
+    };
+    let min_vx = w_px.min((120.0 * scale).round() as i32).max(40);
+    let min_vy = h_px.min((72.0 * scale).round() as i32).max(32);
+    let lo_x = min_x - w_px + min_vx;
+    let hi_x = (max_x - min_vx).max(lo_x);
+    let lo_y = min_y - h_px + min_vy;
+    let hi_y = (max_y - min_vy).max(lo_y);
+    (x.clamp(lo_x, hi_x), y.clamp(lo_y, hi_y))
+}
+
 fn viewport_info(app: &AppHandle, win: &tauri::WebviewWindow) -> (bool, Value) {
     let (Ok(pos), Ok(sz), Ok(sc)) = (win.outer_position(), win.outer_size(), win.scale_factor()) else {
         return (false, serde_json::json!({ "left": 0, "top": 0, "width": 900, "height": 200 }));
     };
-    let bx = f64::from(pos.x) / sc;
-    let by = f64::from(pos.y) / sc;
     let bw = f64::from(sz.width) / sc;
     let bh = f64::from(sz.height) / sc;
 
@@ -158,25 +247,24 @@ fn viewport_info(app: &AppHandle, win: &tauri::WebviewWindow) -> (bool, Value) {
         .flatten()
         .or_else(|| app.primary_monitor().ok().flatten());
     let Some(m) = monitor else {
-        return (by <= 100.0, serde_json::json!({ "left": 0, "top": 0, "width": bw, "height": bh }));
+        return (f64::from(pos.y) / sc <= 100.0, serde_json::json!({ "left": 0, "top": 0, "width": bw, "height": bh }));
     };
-    let msc = m.scale_factor();
     let mpos = m.position();
     let msz = m.size();
-    let ax = f64::from(mpos.x) / msc;
-    let ay = f64::from(mpos.y) / msc;
-    let aw = f64::from(msz.width) / msc;
-    let ah = f64::from(msz.height) / msc;
+    let ax = mpos.x;
+    let ay = mpos.y;
+    let ar = mpos.x + msz.width as i32;
+    let ab = mpos.y + msz.height as i32;
 
-    let left = bx.max(ax);
-    let top = by.max(ay);
-    let right = (bx + bw).min(ax + aw);
-    let bottom = (by + bh).min(ay + ah);
-    let vp_left = (left - bx).max(0.0);
-    let vp_top = (top - by).max(0.0);
-    let vp_width = (right - left).max(0.0);
-    let vp_height = (bottom - top).max(0.0);
-    let near_top = by <= ay + 100.0;
+    let left = pos.x.max(ax);
+    let top = pos.y.max(ay);
+    let right = (pos.x + sz.width as i32).min(ar);
+    let bottom = (pos.y + sz.height as i32).min(ab);
+    let vp_left = (f64::from(left - pos.x) / sc).max(0.0);
+    let vp_top = (f64::from(top - pos.y) / sc).max(0.0);
+    let vp_width = (f64::from(right - left) / sc).max(0.0);
+    let vp_height = (f64::from(bottom - top) / sc).max(0.0);
+    let near_top = f64::from(pos.y - ay) / sc <= 100.0;
 
     (
         near_top,
@@ -194,36 +282,41 @@ fn ensure_overlay_window(app: &AppHandle, cfg: &OverlayConfig) -> Result<tauri::
         return Ok(existing);
     }
     let (w, h) = dimensions(cfg, false);
-    let saved = data_path(app, "overlay-position.json")
+    let win = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
+        .title("YTM Desk 桌面歌词")
+        .transparent(true)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .resizable(false)
+        .visible(false)
+        .inner_size(w, h)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let scale = win
+        .scale_factor()
         .ok()
-        .and_then(|p| fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice::<SavedPosition>(&b).ok());
-
-    let mut builder =
-        WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
-            .title("YTM Desk 桌面歌词")
-            .transparent(true)
-            .decorations(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .shadow(false)
-            .resizable(false)
-            .visible(false)
-            .inner_size(w, h);
-
-    if let Some(pos) = saved {
-        builder = builder.position(pos.x, pos.y);
+        .or_else(|| app.primary_monitor().ok().flatten().map(|m| m.scale_factor()))
+        .unwrap_or(1.0);
+    let w_px = (w * scale).round() as i32;
+    let h_px = (h * scale).round() as i32;
+    let target_pos = if let Some((px, py)) = load_physical_pos(app, scale) {
+        clamp_to_desktop_px(app, Some(&win), px, py, w_px, h_px, scale)
     } else if let Ok(Some(monitor)) = app.primary_monitor() {
-        let size = monitor.size();
-        let scale = monitor.scale_factor();
-        let screen_w = f64::from(size.width) / scale;
-        let screen_h = f64::from(size.height) / scale;
-        let x = ((screen_w - w) / 2.0).max(16.0);
-        let y = (screen_h - h - 72.0).max(24.0);
-        builder = builder.position(x, y);
-    }
+        let area = monitor.work_area();
+        let msc = monitor.scale_factor();
+        let mw_px = (w * msc).round() as i32;
+        let mh_px = (h * msc).round() as i32;
+        let x = area.position.x + ((area.size.width as i32 - mw_px) / 2).max(0);
+        let y = area.position.y + (area.size.height as i32 - mh_px - (56.0 * msc).round() as i32).max(16);
+        (x, y)
+    } else {
+        (100, 100)
+    };
+    let _ = win.set_position(PhysicalPosition::new(target_pos.0, target_pos.1));
 
-    let win = builder.build().map_err(|e| e.to_string())?;
     let initial_editing = app
         .try_state::<OverlayState>()
         .and_then(|s| s.editing.lock().ok().map(|v| *v))
@@ -239,27 +332,22 @@ fn ensure_overlay_window(app: &AppHandle, cfg: &OverlayConfig) -> Result<tauri::
         tauri::WindowEvent::Moved(_) => {
             if let Some(state) = app_handle.try_state::<OverlayState>() {
                 let editing = state.editing.lock().map(|v| *v).unwrap_or(false);
-                if editing {
+                let dragging = state.drag.lock().map(|d| d.is_some()).unwrap_or(false);
+                if editing && !dragging {
                     if let Some(w) = app_handle.get_webview_window("overlay") {
-                        if let (Ok(pos), Ok(scale)) = (w.outer_position(), w.scale_factor()) {
-                            let saved = SavedPosition {
-                                x: f64::from(pos.x) / scale,
-                                y: f64::from(pos.y) / scale,
-                            };
-                            if let Ok(file) = data_path(&app_handle, "overlay-position.json") {
-                                if let Ok(bytes) = serde_json::to_vec(&saved) {
-                                    let _ = crate::resume::write(&file, &bytes);
-                                }
+                        if w.is_visible().unwrap_or(false) {
+                            if let Ok(pos) = w.outer_position() {
+                                save_physical_pos(&app_handle, pos.x, pos.y);
                             }
-                        }
-                        let (nt, vp) = viewport_info(&app_handle, &w);
-                        if let Ok(mut slot) = state.near_top.lock() {
-                            *slot = nt;
-                        }
-                        if let Ok(vp_json) = serde_json::to_string(&vp) {
-                            let _ = w.eval(&format!(
-                                "window.__ytmOverlaySetEdge && window.__ytmOverlaySetEdge({nt}, {vp_json});"
-                            ));
+                            let (nt, vp) = viewport_info(&app_handle, &w);
+                            if let Ok(mut slot) = state.near_top.lock() {
+                                *slot = nt;
+                            }
+                            if let Ok(vp_json) = serde_json::to_string(&vp) {
+                                let _ = w.eval(&format!(
+                                    "window.__ytmOverlaySetEdge && window.__ytmOverlaySetEdge({nt}, {vp_json});"
+                                ));
+                            }
                         }
                     }
                 }
@@ -276,44 +364,54 @@ fn clamp_overlay_position(
     next_w: f64,
     next_h: f64,
 ) {
-    let cur = (
-        win.outer_position().ok(),
-        win.outer_size().ok(),
-        win.scale_factor().ok(),
-    );
+    let sc = win.scale_factor().unwrap_or(1.0);
     let monitor = win
         .current_monitor()
         .ok()
         .flatten()
         .or_else(|| app.primary_monitor().ok().flatten());
-    let Some(m) = monitor else {
-        let _ = win.set_size(LogicalSize::new(next_w, next_h));
+    let (w, h) = if let Some(m) = monitor {
+        let msc = m.scale_factor();
+        let aw = f64::from(m.size().width) / msc;
+        let ah = f64::from(m.size().height) / msc;
+        (next_w.min(aw), next_h.min(ah))
+    } else {
+        (next_w, next_h)
+    };
+
+    let target_pw = (w * sc).round() as i32;
+    let target_ph = (h * sc).round() as i32;
+
+    let cur_pos = win.outer_position().ok();
+    let cur_sz = win.outer_size().ok();
+    let cur_pw = cur_sz.map(|s| s.width as i32).unwrap_or(target_pw);
+    let cur_ph = cur_sz.map(|s| s.height as i32).unwrap_or(target_ph);
+
+    let size_changed = (cur_pw - target_pw).abs() > 2 || (cur_ph - target_ph).abs() > 2;
+    if size_changed {
+        let _ = win.set_size(LogicalSize::new(w, h));
+    }
+
+    let (raw_x, raw_y) = if let Some(pos) = cur_pos.filter(|p| p.x > -30_000 && p.y > -30_000) {
+        let dx = if (cur_pw - target_pw).abs() > 2 {
+            (cur_pw - target_pw) / 2
+        } else {
+            0
+        };
+        (pos.x + dx, pos.y)
+    } else if let Some((px, py)) = load_physical_pos(app, sc) {
+        (px, py)
+    } else {
         return;
     };
-    let m_scale = m.scale_factor();
-    let mpos = m.position();
-    let msz = m.size();
-    let ax = f64::from(mpos.x) / m_scale;
-    let ay = f64::from(mpos.y) / m_scale;
-    let aw = f64::from(msz.width) / m_scale;
-    let ah = f64::from(msz.height) / m_scale;
-    let w = next_w.min(aw);
-    let h = next_h.min(ah);
 
-    let (x, y) = if let (Some(pos), Some(sz), Some(sc)) = cur {
-        let cur_x = f64::from(pos.x) / sc;
-        let cur_y = f64::from(pos.y) / sc;
-        let cur_w = f64::from(sz.width) / sc;
-        (cur_x + (cur_w - w) / 2.0, cur_y)
-    } else {
-        (ax + (aw - w) / 2.0, ay + ah - h - 72.0)
-    };
-    let min_vx = w.min(120.0);
-    let min_vy = h.min(80.0);
-    let clamped_x = x.clamp(ax - w + min_vx, ax + aw - min_vx);
-    let clamped_y = y.clamp(ay - h + min_vy, ay + ah - min_vy);
-    let _ = win.set_size(LogicalSize::new(w, h));
-    let _ = win.set_position(LogicalPosition::new(clamped_x, clamped_y));
+    let (clamped_x, clamped_y) =
+        clamp_to_desktop_px(app, Some(win), raw_x, raw_y, target_pw, target_ph, sc);
+    let moved = cur_pos.is_none_or(|p| p.x != clamped_x || p.y != clamped_y);
+    if moved {
+        let _ = win.set_position(PhysicalPosition::new(clamped_x, clamped_y));
+        save_physical_pos(app, clamped_x, clamped_y);
+    }
 }
 
 fn current_status(app: &AppHandle) -> OverlayStatus {
@@ -406,11 +504,11 @@ pub async fn overlay_config(
         let file = data_path(&app, "overlay-config.json")?;
         let bytes = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
         crate::resume::write(&file, &bytes)?;
-        let (prev_enabled, prev_width, prev_layout) = state
+        let (prev_enabled, prev_width, prev_layout, prev_font) = state
             .config
             .lock()
-            .map(|c| (c.enabled, c.width, c.layout.clone()))
-            .unwrap_or((false, 900, "horizontal".into()));
+            .map(|c| (c.enabled, c.width, c.layout.clone(), c.font_size))
+            .unwrap_or((false, 900, "horizontal".into(), 32));
         let becoming_enabled = !prev_enabled && next.enabled;
         if !next.enabled {
             if let Ok(mut ed) = state.editing.lock() {
@@ -421,8 +519,10 @@ pub async fn overlay_config(
                 *ed = true;
             }
         }
-        let geometry_changed =
-            prev_enabled != next.enabled || prev_width != next.width || prev_layout != next.layout;
+        let geometry_changed = prev_enabled != next.enabled
+            || prev_width != next.width
+            || prev_layout != next.layout
+            || prev_font != next.font_size;
         if let Ok(mut cfg) = state.config.lock() {
             *cfg = next;
         }
@@ -546,20 +646,18 @@ pub async fn overlay_reset(app: AppHandle) -> Result<OverlayStatus, String> {
     if let Ok(Some(m)) = app.primary_monitor() {
         let sc = m.scale_factor();
         let area = m.work_area();
-        let ax = f64::from(area.position.x) / sc;
-        let ay = f64::from(area.position.y) / sc;
         let aw = f64::from(area.size.width) / sc;
         let ah = f64::from(area.size.height) / sc;
-        let x = ax + ((aw - w.min(aw)) / 2.0).max(0.0);
-        let y = ay + (ah - h.min(ah) - 48.0).max(16.0);
-        if let Ok(file) = data_path(&app, "overlay-position.json") {
-            if let Ok(bytes) = serde_json::to_vec(&SavedPosition { x, y }) {
-                let _ = crate::resume::write(&file, &bytes);
-            }
-        }
+        let clamped_w = w.min(aw);
+        let clamped_h = h.min(ah);
+        let pw = (clamped_w * sc).round() as i32;
+        let ph = (clamped_h * sc).round() as i32;
+        let px = area.position.x + ((area.size.width as i32 - pw) / 2).max(0);
+        let py = area.position.y + (area.size.height as i32 - ph - (48.0 * sc).round() as i32).max(16);
+        save_physical_pos(&app, px, py);
         if let Some(win) = app.get_webview_window("overlay") {
-            let _ = win.set_size(LogicalSize::new(w.min(aw), h.min(ah)));
-            let _ = win.set_position(LogicalPosition::new(x, y));
+            let _ = win.set_size(LogicalSize::new(clamped_w, clamped_h));
+            let _ = win.set_position(PhysicalPosition::new(px, py));
         }
     }
     if let Ok(mut ed) = state.editing.lock() {
@@ -602,13 +700,12 @@ pub fn overlay_drag(
         });
         if let Ok(mut slot) = state.drag.lock() {
             *slot = Some(DragState {
-                x: f64::from(pos.x) / sc,
-                y: f64::from(pos.y) / sc,
-                w: f64::from(sz.width) / sc,
-                h: f64::from(sz.height) / sc,
+                px: pos.x,
+                py: pos.y,
+                pw: sz.width as i32,
+                ph: sz.height as i32,
                 cursor_px: cpx,
                 cursor_py: cpy,
-                scale: sc,
             });
         }
         return Ok(viewport_info(&app, &win).1);
@@ -621,39 +718,15 @@ pub fn overlay_drag(
 
     let (cpx, cpy) = cursor_screen_px().unwrap_or_else(|| {
         (
-            (origin_x.unwrap_or(0.0) * orig.scale).round() as i32,
-            (origin_y.unwrap_or(0.0) * orig.scale).round() as i32,
+            (origin_x.unwrap_or(0.0) * sc).round() as i32,
+            (origin_y.unwrap_or(0.0) * sc).round() as i32,
         )
     });
-    let dx = f64::from(cpx - orig.cursor_px) / orig.scale;
-    let dy = f64::from(cpy - orig.cursor_py) / orig.scale;
-    let raw_x = orig.x + dx;
-    let raw_y = orig.y + dy;
+    let raw_x = orig.px + (cpx - orig.cursor_px);
+    let raw_y = orig.py + (cpy - orig.cursor_py);
+    let (nx, ny) = clamp_to_desktop_px(&app, Some(&win), raw_x, raw_y, orig.pw, orig.ph, sc);
 
-    let monitor = win
-        .current_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| app.primary_monitor().ok().flatten());
-    let (nx, ny) = if let Some(m) = monitor {
-        let msc = m.scale_factor();
-        let mpos = m.position();
-        let msz = m.size();
-        let ax = f64::from(mpos.x) / msc;
-        let ay = f64::from(mpos.y) / msc;
-        let aw = f64::from(msz.width) / msc;
-        let ah = f64::from(msz.height) / msc;
-        let min_vx = orig.w.min(120.0);
-        let min_vy = orig.h.min(80.0);
-        (
-            raw_x.clamp(ax - orig.w + min_vx, ax + aw - min_vx),
-            raw_y.clamp(ay - orig.h + min_vy, ay + ah - min_vy),
-        )
-    } else {
-        (raw_x, raw_y)
-    };
-
-    let _ = win.set_position(LogicalPosition::new(nx, ny));
+    let _ = win.set_position(PhysicalPosition::new(nx, ny));
     let (nt, vp) = viewport_info(&app, &win);
     if let Ok(mut slot) = state.near_top.lock() {
         *slot = nt;
@@ -663,11 +736,7 @@ pub fn overlay_drag(
         if let Ok(mut slot) = state.drag.lock() {
             *slot = None;
         }
-        if let Ok(file) = data_path(&app, "overlay-position.json") {
-            if let Ok(bytes) = serde_json::to_vec(&SavedPosition { x: nx, y: ny }) {
-                let _ = crate::resume::write(&file, &bytes);
-            }
-        }
+        save_physical_pos(&app, nx, ny);
     }
     Ok(vp)
 }
@@ -690,15 +759,12 @@ pub fn overlay_nudge(app: AppHandle, dx: f64, dy: f64) {
     let Some(win) = app.get_webview_window("overlay") else {
         return;
     };
-    if let (Ok(pos), Ok(scale)) = (win.outer_position(), win.scale_factor()) {
-        let nx = f64::from(pos.x) / scale + dx.clamp(-20.0, 20.0);
-        let ny = f64::from(pos.y) / scale + dy.clamp(-20.0, 20.0);
-        let _ = win.set_position(LogicalPosition::new(nx, ny));
-        if let Ok(file) = data_path(&app, "overlay-position.json") {
-            if let Ok(bytes) = serde_json::to_vec(&SavedPosition { x: nx, y: ny }) {
-                let _ = crate::resume::write(&file, &bytes);
-            }
-        }
+    if let (Ok(pos), Ok(sz), Ok(scale)) = (win.outer_position(), win.outer_size(), win.scale_factor()) {
+        let raw_x = pos.x + (dx.clamp(-20.0, 20.0) * scale).round() as i32;
+        let raw_y = pos.y + (dy.clamp(-20.0, 20.0) * scale).round() as i32;
+        let (nx, ny) = clamp_to_desktop_px(&app, Some(&win), raw_x, raw_y, sz.width as i32, sz.height as i32, scale);
+        let _ = win.set_position(PhysicalPosition::new(nx, ny));
+        save_physical_pos(&app, nx, ny);
         let (nt, vp) = viewport_info(&app, &win);
         if let Ok(mut slot) = state.near_top.lock() {
             *slot = nt;
@@ -730,17 +796,8 @@ async fn lock_inner_async(app: &AppHandle, _toolbar_height: f64) -> Result<Overl
         *d = None;
     }
     if let Some(win) = app.get_webview_window("overlay") {
-        if let (Ok(pos), Ok(scale)) = (win.outer_position(), win.scale_factor()) {
-            let saved = SavedPosition {
-                x: f64::from(pos.x) / scale,
-                y: f64::from(pos.y) / scale,
-            };
-            if let Ok(file) = data_path(app, "overlay-position.json") {
-                if let Ok(bytes) = serde_json::to_vec(&saved) {
-                    let _ = crate::resume::write(&file, &bytes);
-                }
-            }
-            let _ = win.set_position(LogicalPosition::new(saved.x, saved.y));
+        if let Ok(pos) = win.outer_position() {
+            save_physical_pos(app, pos.x, pos.y);
         }
     }
     if let Ok(mut ed) = state.editing.lock() {
@@ -749,7 +806,11 @@ async fn lock_inner_async(app: &AppHandle, _toolbar_height: f64) -> Result<Overl
     if let Ok(mut fh) = state.fit_height.lock() {
         *fh = 0.0;
     }
-    let _ = push_to_overlay_async(app, true, false).await;
+    let _ = push_to_overlay_async(app, false, false).await;
+    if let Some(win) = app.get_webview_window("overlay") {
+        crate::now_widget::apply_window_interactive(&win, false);
+        crate::now_widget::ensure_topmost_no_activate(&win);
+    }
     let status = current_status(app);
     let _ = app.emit("overlay-state-changed", status.clone());
     Ok(status)

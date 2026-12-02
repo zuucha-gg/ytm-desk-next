@@ -8,12 +8,18 @@ const emit = obj => process.stdout.write(JSON.stringify(obj) + '\n');
 let ws = null;
 let serverUrl = lt.DEFAULT_RELAY_URL;
 let username = '';
+let sessionToken = '';
 let pendingAction = null;
 let autoApprove = true;
 let pingTimer = null;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
+let manualClose = false;
+let lastServerActivityAt = 0;
 let pingSeq = 0;
 let clockOffsetMs = 0; // estimated serverMs - Date.now()
 let pingSampleCount = 0;
+const RECONNECT_DELAYS_MS = [1000, 2000, 3000, 5000, 7000, 10000, 12000, 15000, 15000, 15000];
 
 let state = {
   connectionState: 'disconnected', // disconnected | connecting | connected | error
@@ -66,8 +72,15 @@ function estimatePosition(pos, effectiveServerTime, playing) {
   return Math.max(0, Number(pos) + delta);
 }
 
+function clearReconnectTimer() {
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+}
+
 function resetRoomState(keepError = '') {
+  clearReconnectTimer();
   if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+  sessionToken = '';
+  reconnectAttempts = 0;
   state = {
     ...state,
     connectionState: 'disconnected',
@@ -100,6 +113,32 @@ function closeSocket() {
   }
 }
 
+function scheduleReconnect(reason) {
+  if (manualClose || !sessionToken || state.role === 'none') {
+    resetRoomState(reason || '与共同收听服务器的连接已断开');
+    return;
+  }
+  if (reconnectAttempts >= RECONNECT_DELAYS_MS.length) {
+    resetRoomState(reason || '多次重连失败，已离开共同收听房间');
+    return;
+  }
+  const delayMs = RECONNECT_DELAYS_MS[reconnectAttempts];
+  reconnectAttempts += 1;
+  state = {
+    ...state,
+    connectionState: 'connecting',
+    error: '',
+    statusMessage: `连接波动，正在自动重连 (${reconnectAttempts}/${RECONNECT_DELAYS_MS.length})…`,
+  };
+  publishState();
+  clearReconnectTimer();
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (manualClose || !sessionToken) return;
+    connectAndRun(serverUrl, { kind: 'reconnect', sessionToken });
+  }, delayMs);
+}
+
 function handleServerMessage(buf) {
   let msg;
   try {
@@ -130,11 +169,14 @@ function handleServerMessage(buf) {
       break;
     }
     case 'room_created': {
-      let roomCode = ''; let userId = '';
+      let roomCode = ''; let userId = ''; let token = '';
       r.readFields((f, wt, v) => {
         if (f === 1) roomCode = v.toString('utf8');
         else if (f === 2) userId = v.toString('utf8');
+        else if (f === 3) token = v.toString('utf8');
       });
+      if (token) sessionToken = token;
+      reconnectAttempts = 0;
       state = {
         ...state,
         connectionState: 'connected',
@@ -172,12 +214,15 @@ function handleServerMessage(buf) {
       break;
     }
     case 'join_approved': {
-      let roomCode = ''; let userId = ''; let roomState = null;
+      let roomCode = ''; let userId = ''; let token = ''; let roomState = null;
       r.readFields((f, wt, v) => {
         if (f === 1) roomCode = v.toString('utf8');
         else if (f === 2) userId = v.toString('utf8');
+        else if (f === 3) token = v.toString('utf8');
         else if (f === 4) roomState = lt.decodeRoomState(v);
       });
+      if (token) sessionToken = token;
+      reconnectAttempts = 0;
       state = {
         ...state,
         connectionState: 'connected',
@@ -215,9 +260,60 @@ function handleServerMessage(buf) {
       }
       break;
     }
+    case 'reconnected': {
+      let roomCode = ''; let userId = ''; let roomState = null; let isHost = false;
+      r.readFields((f, wt, v) => {
+        if (f === 1) roomCode = v.toString('utf8');
+        else if (f === 2) userId = v.toString('utf8');
+        else if (f === 3) roomState = lt.decodeRoomState(v);
+        else if (f === 4) isHost = v !== 0n;
+      });
+      reconnectAttempts = 0;
+      const nextRole = isHost || (roomState && roomState.hostId === userId) ? 'host' : 'guest';
+      const nextPos = roomState ? estimatePosition(roomState.position, roomState.lastUpdate, roomState.isPlaying) : state.positionMs;
+      state = {
+        ...state,
+        connectionState: 'connected',
+        role: nextRole,
+        roomCode: roomCode || state.roomCode,
+        inviteCode: lt.encodeInvite(serverUrl, roomCode || state.roomCode),
+        serverUrl,
+        userId: userId || state.userId,
+        hostId: roomState ? roomState.hostId : state.hostId,
+        users: roomState ? roomState.users : state.users,
+        currentTrack: roomState ? roomState.currentTrack : state.currentTrack,
+        isPlaying: roomState ? roomState.isPlaying : state.isPlaying,
+        positionMs: nextPos,
+        lastUpdateMs: Date.now(),
+        volume: roomState ? roomState.volume : state.volume,
+        queue: roomState ? roomState.queue : state.queue,
+        revision: roomState ? roomState.revision : state.revision,
+        waitingApproval: false,
+        error: '',
+        statusMessage: '网络恢复，已自动重连回房间',
+      };
+      publishState();
+      if (nextRole === 'host') {
+        emit({ type: 'host-sync-needed' });
+      } else if (roomState && roomState.currentTrack) {
+        emit({
+          type: 'apply-sync',
+          sync: {
+            kind: 'state',
+            currentTrack: roomState.currentTrack,
+            isPlaying: roomState.isPlaying,
+            positionMs: nextPos,
+            volume: roomState.volume,
+            queue: roomState.queue,
+          },
+        });
+      }
+      break;
+    }
     case 'join_rejected': {
       let reason = '';
       r.readFields((f, wt, v) => { if (f === 1) reason = v.toString('utf8'); });
+      manualClose = true;
       closeSocket();
       resetRoomState(reason || '主持人拒绝了您的加入申请');
       break;
@@ -266,13 +362,24 @@ function handleServerMessage(buf) {
     case 'kicked': {
       let reason = '';
       r.readFields((f, wt, v) => { if (f === 1) reason = v.toString('utf8'); });
+      manualClose = true;
       closeSocket();
       resetRoomState(reason || '您已被主持人移出房间');
       break;
     }
     case 'error': {
-      let message = '';
-      r.readFields((f, wt, v) => { if (f === 2) message = v.toString('utf8'); });
+      let code = ''; let message = '';
+      r.readFields((f, wt, v) => {
+        if (f === 1) code = v.toString('utf8');
+        else if (f === 2) message = v.toString('utf8');
+      });
+      const fatalSession = /INVALID_SESSION|SESSION_EXPIRED|ROOM_NOT_FOUND/i.test(code) || /session|expired|not found/i.test(message);
+      if (fatalSession && reconnectAttempts > 0) {
+        manualClose = true;
+        closeSocket();
+        resetRoomState(message || '原共同收听房间已过期或已关闭，请重新创建或加入');
+        break;
+      }
       state.error = message || '共同收听同步发生错误';
       state.waitingApproval = false;
       publishState();
@@ -409,18 +516,30 @@ function handleServerMessage(buf) {
 }
 
 function connectAndRun(targetUrl, action) {
+  const isReconnect = action.kind === 'reconnect';
+  clearReconnectTimer();
   closeSocket();
+  manualClose = false;
+  if (!isReconnect) {
+    sessionToken = '';
+    reconnectAttempts = 0;
+  }
   serverUrl = lt.normalizeRelayUrl(targetUrl);
   pendingAction = action;
   clockOffsetMs = 0;
   pingSampleCount = 0;
+  lastServerActivityAt = Date.now();
   state = {
     ...state,
     connectionState: 'connecting',
     serverUrl,
     error: '',
     waitingApproval: action.kind === 'join',
-    statusMessage: action.kind === 'create' ? '正在创建共同收听房间…' : '正在连接并等待加入房间…',
+    statusMessage: isReconnect
+      ? `连接波动，正在自动重连 (${Math.max(1, reconnectAttempts)}/${RECONNECT_DELAYS_MS.length})…`
+      : action.kind === 'create'
+        ? '正在创建共同收听房间…'
+        : '正在连接并等待加入房间…',
   };
   publishState();
 
@@ -430,10 +549,18 @@ function connectAndRun(targetUrl, action) {
 
   socket.onopen = () => {
     if (ws !== socket) return;
+    lastServerActivityAt = Date.now();
     state.connectionState = 'connected';
     publishState();
     sendPing();
-    pingTimer = setInterval(sendPing, 20000);
+    pingTimer = setInterval(() => {
+      if (ws !== socket) return;
+      if (Date.now() - lastServerActivityAt > 45000) {
+        try { socket.close(); } catch {}
+        return;
+      }
+      sendPing();
+    }, 15000);
     if (pendingAction) {
       const act = pendingAction;
       pendingAction = null;
@@ -446,12 +573,17 @@ function connectAndRun(targetUrl, action) {
         w.string(1, act.roomCode);
         w.string(2, act.username);
         sendProto('join_room', w);
+      } else if (act.kind === 'reconnect') {
+        const w = new lt.ProtoWriter();
+        w.string(1, act.sessionToken);
+        sendProto('reconnect', w);
       }
     }
   };
 
   socket.onmessage = ev => {
     if (ws !== socket) return;
+    lastServerActivityAt = Date.now();
     if (ev.data instanceof ArrayBuffer) {
       handleServerMessage(Buffer.from(ev.data));
     } else if (Buffer.isBuffer(ev.data)) {
@@ -461,16 +593,21 @@ function connectAndRun(targetUrl, action) {
 
   socket.onerror = () => {
     if (ws !== socket) return;
-    state.error = '无法连接到同步服务器，请检查网络或邀请码';
-    state.waitingApproval = false;
-    state.connectionState = 'error';
-    publishState();
+    if (!sessionToken || state.role === 'none') {
+      state.error = '无法连接到同步服务器，请检查网络或邀请码';
+      state.waitingApproval = false;
+      state.connectionState = 'error';
+      publishState();
+    }
   };
 
   socket.onclose = () => {
     if (ws !== socket) return;
+    if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
     ws = null;
-    if (state.role !== 'none' || state.waitingApproval) {
+    if (!manualClose && sessionToken && state.role !== 'none') {
+      scheduleReconnect(state.error);
+    } else if (state.role !== 'none' || state.waitingApproval) {
       resetRoomState(state.error || '与共同收听服务器的连接已断开');
     } else {
       state.connectionState = 'disconnected';
@@ -500,6 +637,7 @@ function handleCommand(cmd) {
         break;
       }
       case 'leave_room': {
+        manualClose = true;
         sendProto('leave_room', null);
         closeSocket();
         resetRoomState('');

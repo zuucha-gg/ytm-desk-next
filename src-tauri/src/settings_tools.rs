@@ -298,12 +298,75 @@ pub struct UpdateCheckResult {
     pub notes: String,
 }
 
+fn parse_semver_parts(raw: &str) -> Vec<u32> {
+    raw.trim()
+        .trim_start_matches(['v', 'V'])
+        .split('-')
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .filter_map(|p| p.parse::<u32>().ok())
+        .collect()
+}
+
+fn is_newer_version(remote: &str, current: &str) -> bool {
+    let r = parse_semver_parts(remote);
+    let c = parse_semver_parts(current);
+    if r.is_empty() || c.is_empty() {
+        return false;
+    }
+    let len = r.len().max(c.len());
+    for i in 0..len {
+        let rv = *r.get(i).unwrap_or(&0);
+        let cv = *c.get(i).unwrap_or(&0);
+        if rv != cv {
+            return rv > cv;
+        }
+    }
+    false
+}
+
+fn parse_release_update(val: &serde_json::Value, current: &str) -> Option<UpdateCheckResult> {
+    let tag = val["tag_name"]
+        .as_str()?
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_owned();
+    if tag.is_empty() {
+        return None;
+    }
+    let url = val["html_url"].as_str().unwrap_or("").to_owned();
+    let download_url = val["assets"]
+        .as_array()
+        .and_then(|assets| {
+            assets.iter().find_map(|a| {
+                let n = a["name"].as_str()?.to_ascii_lowercase();
+                if n.ends_with(".exe") {
+                    a["browser_download_url"].as_str().map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_default();
+    let notes = val["body"].as_str().unwrap_or("").chars().take(1000).collect();
+    let has_update = is_newer_version(&tag, current);
+    Some(UpdateCheckResult {
+        current_version: current.to_owned(),
+        latest_version: tag,
+        has_update,
+        release_url: url,
+        download_url,
+        notes,
+    })
+}
+
 #[tauri::command]
 pub async fn check_app_update(app: AppHandle) -> Result<UpdateCheckResult, String> {
     let current = app.package_info().version.to_string();
     tauri::async_runtime::spawn_blocking(move || {
         let mut agent_builder =
-            ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(8)));
+            ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(10)));
         if let Some(proxy_url) = current_proxy() {
             if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
                 agent_builder = agent_builder.proxy(Some(proxy));
@@ -315,41 +378,33 @@ pub async fn check_app_update(app: AppHandle) -> Result<UpdateCheckResult, Strin
             .header("User-Agent", "YTM-Desk-Next")
             .header("Accept", "application/vnd.github+json")
             .call();
-        match resp {
-            Ok(mut r) if r.status().is_success() => {
+        if let Ok(mut r) = resp {
+            if r.status().is_success() {
                 if let Ok(val) = r.body_mut().read_json::<serde_json::Value>() {
-                    let tag = val["tag_name"]
-                        .as_str()
-                        .unwrap_or(&current)
-                        .trim_start_matches('v')
-                        .to_owned();
-                    let url = val["html_url"].as_str().unwrap_or("").to_owned();
-                    let download_url = val["assets"]
-                        .as_array()
-                        .and_then(|assets| {
-                            assets.iter().find_map(|a| {
-                                let n = a["name"].as_str()?.to_ascii_lowercase();
-                                if n.ends_with(".exe") {
-                                    a["browser_download_url"].as_str().map(str::to_owned)
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .unwrap_or_default();
-                    let notes = val["body"].as_str().unwrap_or("").chars().take(600).collect();
-                    let has_update = !tag.is_empty() && tag != current;
-                    return Ok(UpdateCheckResult {
-                        current_version: current,
-                        latest_version: tag,
-                        has_update,
-                        release_url: url,
-                        download_url,
-                        notes,
-                    });
+                    if let Some(parsed) = parse_release_update(&val, &current) {
+                        return Ok(parsed);
+                    }
                 }
             }
-            _ => {}
+        }
+        if let Ok(mut r) = agent
+            .get("https://api.github.com/repos/zuucha-gg/ytm-desk-next/releases?per_page=5")
+            .header("User-Agent", "YTM-Desk-Next")
+            .header("Accept", "application/vnd.github+json")
+            .call()
+        {
+            if r.status().is_success() {
+                if let Ok(arr) = r.body_mut().read_json::<Vec<serde_json::Value>>() {
+                    if let Some(rel) = arr
+                        .iter()
+                        .find(|v| !v["draft"].as_bool().unwrap_or(false) && !v["prerelease"].as_bool().unwrap_or(false))
+                    {
+                        if let Some(parsed) = parse_release_update(rel, &current) {
+                            return Ok(parsed);
+                        }
+                    }
+                }
+            }
         }
         Ok(UpdateCheckResult {
             current_version: current.clone(),

@@ -433,6 +433,15 @@ button.setting-row:hover:enabled { background: var(--hover); }
 /* Toast Feedback Pill */
 .toast-pill { position: fixed; right: 22px; bottom: 96px; z-index: 45; padding: 8px 14px; border-radius: 999px; background: var(--surface); border: 1px solid var(--accent); color: var(--ink); font-size: 12.5px; box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45); }
 
+/* Auto-Update Prompt Card */
+.update-banner { position: fixed; right: 22px; bottom: 102px; z-index: 62; width: min(370px, calc(100vw - 32px)); padding: 14px 16px; border-radius: 16px; background: color-mix(in srgb, var(--surface) 95%, #000); border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border)); color: var(--ink); box-shadow: 0 18px 42px rgba(0, 0, 0, 0.52); backdrop-filter: blur(16px); display: flex; flex-direction: column; gap: 10px; }
+.update-banner-head { display: flex; align-items: center; gap: 8px; }
+.update-banner-head strong { font-size: 14px; font-weight: 700; color: var(--ink); }
+.update-banner-ver { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); font-weight: 600; margin-right: auto; }
+.update-banner-notes { margin: 0; font-size: 12px; line-height: 1.5; color: var(--muted); max-height: 74px; overflow-y: auto; white-space: pre-line; }
+.update-banner-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.update-banner-actions .pill.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 650; }
+
 /* Real-Time Track Audio Quality Card */
 .quality-wrap { width: min(100%, 400px); margin-top: 2px; }
 .quality-pill { display: inline-flex; align-items: center; gap: 7px; padding: 5px 12px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); color: var(--muted); font-size: 12px; }

@@ -13,7 +13,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Default)]
 pub(crate) struct ListenTogether(Mutex<Option<LtRuntime>>);
@@ -224,22 +224,30 @@ fn apply_guest_sync(
                         let _ = playback.request(Command::Pause).await;
                     }
                     let _ = send_cmd(&input, json!({"op": "buffer_ready", "trackId": tid}));
+                    let _ = app.emit("lt-playback-synced", ());
                 }
                 return;
             }
         }
 
         // Same track: reconcile play/pause and seek drift
+        let mut changed = false;
         if action_name == "pause" || (!is_playing && snap.playing) {
             let _ = playback.request(Command::Pause).await;
+            changed = true;
         } else if (action_name == "play" || is_playing) && !snap.playing {
             let _ = playback.request(Command::Resume).await;
+            changed = true;
         }
 
         let local_ms = (snap.position.max(0.0) * 1000.0).round() as i64;
         let diff_ms = (pos_ms as i64 - local_ms).abs();
         if diff_ms > 350 {
             let _ = playback.request(Command::Seek(pos_ms as f64 / 1000.0)).await;
+            changed = true;
+        }
+        if changed {
+            let _ = app.emit("lt-playback-synced", ());
         }
     });
 }
