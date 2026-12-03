@@ -34,14 +34,25 @@
   --selected: color-mix(in srgb, var(--card) 92%, var(--accent));
 }
 * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
-.desk { isolation: isolate; font-family: var(--desk-font, inherit); }
+.desk { isolation: isolate; font-family: var(--desk-font, inherit); transition: background-color 0.75s ease; }
 .desk :is(h1,h2,h3) { font-family: var(--desk-heading-font, inherit); }
 .theme-art {
   position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: -1;
   opacity: .23; filter: blur(32px) saturate(1.2);
 }
+.bg-crossfade-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.bg-crossfade-layer img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
 .theme-art .artwork-placeholder { visibility: hidden; }
-.desk.cover-backdrop .content { background:color-mix(in srgb,var(--surface) 79%,transparent); }
+.desk.cover-backdrop .content { background:color-mix(in srgb,var(--surface) 79%,transparent); transition: background-color 0.75s ease; }
 [data-look="gradient"] .desk, [data-look="artwork"] .desk, [data-look="motion"] .desk {
   background: radial-gradient(ellipse at 82% 0%, color-mix(in srgb, var(--theme-glow) 86%, transparent), transparent 62%);
 }

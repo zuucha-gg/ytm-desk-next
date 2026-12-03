@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fade } from 'svelte/transition';
   import Artwork from '../Artwork.svelte';
   import TrackJump from './TrackJump.svelte';
   import type { DesktopPreferences, DesktopStatus } from './GeneralSettings.svelte';
@@ -952,12 +953,41 @@
   const listeningStats = createListeningStats();
   let lastPlaybackCheck = 0;
   let lastPlayed: string | null = null;
+  let syncAccountHistory = $state(
+    typeof localStorage !== 'undefined' ? localStorage.getItem('ytm-sync-account-history') !== '0' : true
+  );
+  let ytmReportedTrack = '';
+
+  $effect(() => {
+    const onSyncChange = (ev: Event) => {
+      const detail = (ev as CustomEvent<boolean>).detail;
+      if (typeof detail === 'boolean') syncAccountHistory = detail;
+    };
+    window.addEventListener('ytm-sync-account-history-changed', onSyncChange);
+    return () => window.removeEventListener('ytm-sync-account-history-changed', onSyncChange);
+  });
+
   function updatePlayback(next: Snapshot, restarted = false) {
     const song = next.currentSong;
     const sameTrack = next.index === playback.index && song?.id === playback.currentSong?.id;
     const looped = playback.repeatOne && playback.playing && next.playing && playback.duration != null &&
       playback.position > playback.duration - 1 && next.position < 1;
     const now = performance.now();
+    if (!sameTrack || restarted || looped) {
+      ytmReportedTrack = '';
+    }
+    if (
+      syncAccountHistory &&
+      isTauri() &&
+      song &&
+      next.playing &&
+      next.position >= 15 &&
+      ytmReportedTrack !== song.id &&
+      /^[A-Za-z0-9_-]{11}$/.test(song.id)
+    ) {
+      ytmReportedTrack = song.id;
+      void invoke<boolean>('report_ytm_playback', { videoId: song.id }).catch(() => {});
+    }
     if (historyEnabled) {
       if (song && next.playing && (lastPlayed !== song.id || restarted || looped)) {
         record(song);
@@ -2783,12 +2813,20 @@
   style:--desk-font={fontFamily(appearance.bodyFont,appearance.bodyFontName)} style:--desk-heading-font={fontFamily(appearance.headingFont,appearance.headingFontName)}>
   {#if !appearance.performanceMode && artBackground}
     <div class="theme-art" class:drifting={(look === 'motion' || appearance.coverBackground === 'on') && playback.playing} aria-hidden="true">
-      <Artwork item={playback.currentSong} eager />
+      {#key playback.currentSong?.id ?? ''}
+        <div class="bg-crossfade-layer" in:fade={{ duration: 850 }} out:fade={{ duration: 850 }}>
+          <Artwork item={playback.currentSong} eager />
+        </div>
+      {/key}
     </div>
   {/if}
   {#if !appearance.performanceMode && appearance.ambientGlow && shownSong}
     <div class="desk-ambilight" class:breathing={playback.playing} aria-hidden="true">
-      <Artwork item={shownSong} eager />
+      {#key shownSong.id}
+        <div class="bg-crossfade-layer" in:fade={{ duration: 850 }} out:fade={{ duration: 850 }}>
+          <Artwork item={shownSong} eager />
+        </div>
+      {/key}
     </div>
   {/if}
   <aside class="navigation" aria-label="主导航">

@@ -410,7 +410,7 @@ pub async fn check_app_update(
                                 && (include_pre || !v["prerelease"].as_bool().unwrap_or(false))
                         })
                         .collect();
-                    // 1. Prefer any strictly higher SemVer release first
+                    // 1. Prefer any strictly higher SemVer release from /releases
                     for rel in &eligible {
                         if let Some(parsed) = parse_release_update(rel, &current, false) {
                             if parsed.has_update {
@@ -418,7 +418,24 @@ pub async fn check_app_update(
                             }
                         }
                     }
-                    // 2. When Preview channel is enabled, surface the newest pre-release build
+                    // 2. Fallback to /releases/latest in case GitHub /releases list index lags behind
+                    if let Ok(mut lr) = agent
+                        .get("https://api.github.com/repos/zuucha-gg/ytm-desk-next/releases/latest")
+                        .header("User-Agent", "YTM-Desk-Next")
+                        .header("Accept", "application/vnd.github+json")
+                        .call()
+                    {
+                        if lr.status().is_success() {
+                            if let Ok(val) = lr.body_mut().read_json::<serde_json::Value>() {
+                                if let Some(parsed) = parse_release_update(&val, &current, false) {
+                                    if parsed.has_update {
+                                        return Ok(parsed);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // 3. When Preview channel is enabled, surface the newest pre-release build
                     if include_pre {
                         if let Some(pre) = eligible
                             .iter()
@@ -437,18 +454,16 @@ pub async fn check_app_update(
                 }
             }
         }
-        if !include_pre {
-            if let Ok(mut r) = agent
-                .get("https://api.github.com/repos/zuucha-gg/ytm-desk-next/releases/latest")
-                .header("User-Agent", "YTM-Desk-Next")
-                .header("Accept", "application/vnd.github+json")
-                .call()
-            {
-                if r.status().is_success() {
-                    if let Ok(val) = r.body_mut().read_json::<serde_json::Value>() {
-                        if let Some(parsed) = parse_release_update(&val, &current, false) {
-                            return Ok(parsed);
-                        }
+        if let Ok(mut r) = agent
+            .get("https://api.github.com/repos/zuucha-gg/ytm-desk-next/releases/latest")
+            .header("User-Agent", "YTM-Desk-Next")
+            .header("Accept", "application/vnd.github+json")
+            .call()
+        {
+            if r.status().is_success() {
+                if let Ok(val) = r.body_mut().read_json::<serde_json::Value>() {
+                    if let Some(parsed) = parse_release_update(&val, &current, false) {
+                        return Ok(parsed);
                     }
                 }
             }
@@ -513,15 +528,61 @@ pub async fn download_and_install_update(
     .await
     .map_err(|_| "下载更新任务异常中止".to_string())??;
 
-    std::process::Command::new(&installer_path)
-        .spawn()
-        .map_err(|e| format!("无法启动安装程序: {e}"))?;
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let current_exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let pid = std::process::id();
+        let script_path = std::env::temp_dir().join("ytm-desk-next-silent-updater.ps1");
+        let ps_body = r#"param([int]$OldPid, [string]$Installer, [string]$ExePath)
+for ($i = 0; $i -lt 40; $i++) {
+  if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Milliseconds 250
+}
+Start-Process -FilePath $Installer -ArgumentList '/S' -Wait
+Start-Sleep -Milliseconds 600
+$launch = if ($ExePath -and (Test-Path $ExePath)) { $ExePath } else { Join-Path $env:LOCALAPPDATA 'YTM Desk Next\ytm-desk-next.exe' }
+if (Test-Path $launch) { Start-Process -FilePath $launch }
+Remove-Item -Force -ErrorAction SilentlyContinue $Installer, $MyInvocation.MyCommand.Path
+"#;
+        std::fs::write(&script_path, ps_body)
+            .map_err(|e| format!("无法写入自动升级脚本: {e}"))?;
+        std::process::Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                &script_path.to_string_lossy(),
+                "-OldPid",
+                &pid.to_string(),
+                "-Installer",
+                &installer_path.to_string_lossy(),
+                "-ExePath",
+                &current_exe,
+            ])
+            .spawn()
+            .map_err(|e| format!("无法启动静默更新进程: {e}"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::process::Command::new(&installer_path)
+            .spawn()
+            .map_err(|e| format!("无法启动安装程序: {e}"))?;
+    }
     let handle = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(900));
+        std::thread::sleep(std::time::Duration::from_millis(450));
         handle.exit(0);
     });
-    Ok("已下载并启动新版安装程序，即将自动退出并覆盖升级".into())
+    Ok("正在后台静默升级，完成后将自动重启进入新版本…".into())
 }
 
 #[derive(Clone, serde::Serialize)]

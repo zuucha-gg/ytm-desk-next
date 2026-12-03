@@ -20,6 +20,16 @@
     ['notifyFocused','前台也显示切歌通知','窗口在前台时照常提示。'],
     ['playOnStart','启动后自动继续播放','从上次保存的位置自动播放。'],
   ] as const;
+  let syncAccountHistory = $state(
+    typeof localStorage !== 'undefined' ? localStorage.getItem('ytm-sync-account-history') !== '0' : true
+  );
+  function toggleSyncAccountHistory(checked: boolean) {
+    syncAccountHistory = checked;
+    try {
+      localStorage.setItem('ytm-sync-account-history', checked ? '1' : '0');
+    } catch {}
+    window.dispatchEvent(new CustomEvent('ytm-sync-account-history-changed', { detail: checked }));
+  }
 </script>
 
 <button class="setting-row" onclick={shortcuts}><span><strong>{t('查看快捷键')}</strong><small>Ctrl + H</small></span><Keyboard size={20}/></button>
@@ -33,6 +43,8 @@
 <h3 class="settings-group-title">{t('活动记录')}</h3>
 <label class="setting-row"><span><strong>{t('保存本机播放记录')}</strong><small>{t('用于最近播放、回顾和智能下载。')}</small></span>
   <input type="checkbox" role="switch" checked={history} onchange={e=>setHistory(e.currentTarget.checked)}/></label>
+<label class="setting-row"><span><strong>{t('同步播放记录到 YouTube 账号')}</strong><small>{t('单曲播放满 15 秒后上报到 YouTube 观看历史，计入官方年度 Recap 与推荐（需登录账号）。')}</small></span>
+  <input type="checkbox" role="switch" checked={syncAccountHistory} onchange={e=>toggleSyncAccountHistory(e.currentTarget.checked)}/></label>
 <h3 class="settings-group-title">{t('系统')}</h3>
 {#each fields as [key,label,description] (key)}
   {#if key === 'playOnStart'}

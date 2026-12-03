@@ -171,6 +171,7 @@ pub fn run() {
                 discovery::search_suggestions,
                 discovery::search_suggestions_rich,
                 discovery::search_unified,
+                discovery::report_ytm_playback,
                 catalog::save_offline_song,
                 catalog::list_offline_songs,
                 catalog::remove_offline_song,

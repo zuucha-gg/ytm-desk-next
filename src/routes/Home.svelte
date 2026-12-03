@@ -188,7 +188,10 @@
   let layout = $state<ShelfSettings>({ pinned: [], hidden: [] });
   let editing = $state(false);
   const shelfKey = (section: string[]) =>
-    section[0].startsWith('account-') || section[0].startsWith('mixes-') || section[0].startsWith('native-')
+    section[0].startsWith('account-') ||
+    section[0].startsWith('mixes-') ||
+    section[0].startsWith('native-') ||
+    section[0].startsWith('more-')
       ? 'remote:' + section[1].normalize('NFKC').trim().toLocaleLowerCase()
       : section[0];
 
@@ -201,6 +204,26 @@
       [list]: active ? layout[list].filter(name => name !== key) : [key, ...layout[list]].slice(0, 150),
       [other]: layout[other].filter(name => name !== key),
     };
+    try {
+      localStorage.setItem(layoutKey, JSON.stringify(next));
+      layout = next;
+    } catch {
+      homeStatus = '无法保存首页排列。';
+    }
+  }
+
+  function unhideShelfKey(key: string) {
+    const next = { ...layout, hidden: layout.hidden.filter(name => name !== key) };
+    try {
+      localStorage.setItem(layoutKey, JSON.stringify(next));
+      layout = next;
+    } catch {
+      homeStatus = '无法保存首页排列。';
+    }
+  }
+
+  function showAllShelves() {
+    const next = { ...layout, hidden: [] };
     try {
       localStorage.setItem(layoutKey, JSON.stringify(next));
       layout = next;
@@ -1433,13 +1456,17 @@
     <div class="mood-bar" class:stuck={scrolled} role="tablist" aria-label="心情与场景筛选">
       <button
         class="mood-grid-btn"
-        class:active={editing}
+        class:active={editing || layout.hidden.length > 0}
         aria-expanded={editing}
-        title="自定义首页分区"
-        aria-label="自定义首页分区"
+        title="管理主页分类（显示/隐藏/置顶）"
+        aria-label="管理主页分类"
         onclick={() => (editing = !editing)}
       >
-        <LayoutGrid size={17} />
+        <LayoutGrid size={15} />
+        <span>{t('管理分类')}</span>
+        {#if layout.hidden.length > 0}
+          <em class="hidden-count">{layout.hidden.length}</em>
+        {/if}
       </button>
 
       <div class="mood-chips">
@@ -1458,24 +1485,54 @@
     </div>
 
     {#if editing}
-      <div class="shelf-settings" aria-label="首页分区">
-        {#each currentSections as section (section[0])}
-          {@const key = shelfKey(section)}
-          <div>
-            <span>{t(section[1])}</span>
-            <button
-              aria-pressed={layout.pinned.includes(key)}
-              onclick={() => editShelf(section, 'pinned')}
-              title="置顶分区"
-            >
-              <Pin size={13} />
-              {t(layout.pinned.includes(key) ? '已置顶' : '置顶')}
-            </button>
-            <button onclick={() => editShelf(section, 'hidden')}>
-              {t(layout.hidden.includes(key) ? '显示' : '隐藏')}
-            </button>
+      {@const currentKeys = new Set(currentSections.map(s => shelfKey(s)))}
+      {@const extraHiddenKeys = layout.hidden.filter(k => !currentKeys.has(k) && k.startsWith('remote:'))}
+      <div class="shelf-settings-wrap" aria-label="主页分类设置">
+        <div class="shelf-settings-head">
+          <strong>{t('主页分类显示设置')}</strong>
+          <small>{t('关闭不需要的分类后立即隐藏，可随时重新开启')}</small>
+          <div class="shelf-settings-actions">
+            {#if layout.hidden.length > 0}
+              <button type="button" class="pill-btn" onclick={showAllShelves}>{t('全部显示')}</button>
+            {/if}
+            <button type="button" class="pill-btn primary" onclick={() => (editing = false)}>{t('完成')}</button>
           </div>
-        {/each}
+        </div>
+        <div class="shelf-settings">
+          {#each currentSections as section (section[0])}
+            {@const key = shelfKey(section)}
+            {@const isHidden = layout.hidden.includes(key)}
+            <div class:is-hidden={isHidden}>
+              <label class="shelf-toggle">
+                <input
+                  type="checkbox"
+                  checked={!isHidden}
+                  onchange={() => editShelf(section, 'hidden')}
+                />
+                <span title={t(section[1])}>{t(section[1])}</span>
+              </label>
+              <button
+                type="button"
+                aria-pressed={layout.pinned.includes(key)}
+                disabled={isHidden}
+                onclick={() => editShelf(section, 'pinned')}
+                title="置顶分类"
+              >
+                <Pin size={13} />
+                {t(layout.pinned.includes(key) ? '已置顶' : '置顶')}
+              </button>
+            </div>
+          {/each}
+          {#each extraHiddenKeys as hk (hk)}
+            <div class="is-hidden">
+              <label class="shelf-toggle">
+                <input type="checkbox" checked={false} onchange={() => unhideShelfKey(hk)} />
+                <span title={hk.slice(7)}>{hk.slice(7)}</span>
+              </label>
+              <button type="button" onclick={() => unhideShelfKey(hk)}>{t('恢复显示')}</button>
+            </div>
+          {/each}
+        </div>
       </div>
     {/if}
 
@@ -2250,15 +2307,30 @@
     border-bottom-color: var(--border);
   }
   .mood-grid-btn {
-    width: 34px;
     height: 34px;
+    padding: 0 11px;
     border-radius: 10px;
     flex-shrink: 0;
-    display: grid;
-    place-items: center;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 500;
     background: var(--card);
     border: 1px solid var(--border);
     color: var(--muted);
+    white-space: nowrap;
+  }
+  .mood-grid-btn .hidden-count {
+    font-style: normal;
+    font-size: 11px;
+    padding: 0 6px;
+    height: 18px;
+    line-height: 18px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    color: var(--accent);
+    font-weight: 600;
   }
   .mood-grid-btn:hover,
   .mood-grid-btn.active {
@@ -2605,20 +2677,78 @@
   .controls button {
     gap: 6px;
   }
+  .shelf-settings-wrap {
+    margin-bottom: 18px;
+    padding: 12px 14px;
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--card) 86%, transparent);
+    border: 1px solid var(--border);
+  }
+  .shelf-settings-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    margin-bottom: 10px;
+  }
+  .shelf-settings-head strong {
+    font-size: 13.5px;
+    color: var(--ink);
+  }
+  .shelf-settings-head small {
+    font-size: 12px;
+    color: var(--muted);
+    flex: 1;
+    min-width: 180px;
+  }
+  .shelf-settings-actions {
+    display: flex;
+    gap: 6px;
+  }
+  .shelf-settings-head .pill-btn {
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    background: var(--hover);
+    color: var(--ink);
+  }
+  .shelf-settings-head .pill-btn.primary {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    color: var(--accent);
+    font-weight: 600;
+  }
   .shelf-settings {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
-    gap: 5px 12px;
-    margin-bottom: 18px;
+    grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+    gap: 6px 10px;
   }
   .shelf-settings > div {
     display: flex;
-    gap: 5px;
+    gap: 6px;
     align-items: center;
     min-width: 0;
-    padding: 6px 8px;
-    border-radius: 8px;
+    padding: 6px 10px;
+    border-radius: 9px;
     background: var(--card);
+    border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  }
+  .shelf-settings > div.is-hidden {
+    opacity: 0.58;
+  }
+  .shelf-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1;
+    min-width: 0;
+    cursor: pointer;
+  }
+  .shelf-toggle input[type='checkbox'] {
+    accent-color: var(--accent);
+    width: 15px;
+    height: 15px;
+    cursor: pointer;
+    flex-shrink: 0;
   }
   .shelf-settings span {
     flex: 1;
@@ -2626,19 +2756,25 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    font-size: 13px;
   }
   .shelf-settings button {
     display: flex;
     align-items: center;
     gap: 4px;
     white-space: nowrap;
-    padding: 5px;
-    border-radius: 5px;
+    padding: 4px 7px;
+    border-radius: 6px;
+    font-size: 12px;
     color: var(--muted);
   }
-  .shelf-settings button:hover {
+  .shelf-settings button:hover:not(:disabled) {
     color: var(--ink);
     background: var(--hover);
+  }
+  .shelf-settings button:disabled {
+    opacity: 0.35;
+    cursor: default;
   }
   .shelf-settings button[aria-pressed='true'] {
     color: var(--accent);

@@ -222,6 +222,90 @@ pub(crate) fn request_hl(endpoint: &str, mut body: Value, hl: &str) -> Result<Va
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+pub async fn report_ytm_playback(app: tauri::AppHandle, video_id: String) -> Result<bool, String> {
+    let vid = video_id.trim().to_owned();
+    if vid.len() != 11 || !vid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Ok(false);
+    }
+    let Some((cookie, auth_hdr)) = ytm_auth_headers(&app) else {
+        return Ok(false);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(12)));
+        if let Some(proxy_url) = crate::settings_tools::current_proxy() {
+            if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
+                builder = builder.proxy(Some(proxy));
+            }
+        }
+        let agent: ureq::Agent = builder.build().into();
+        let body = json!({
+            "videoId": vid,
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": "1.20251119.01.00",
+                    "hl": "en"
+                }
+            }
+        });
+        let mut resp = agent
+            .post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("Cookie", &cookie)
+            .header("Authorization", &auth_hdr)
+            .header("Origin", "https://music.youtube.com")
+            .header("X-Origin", "https://music.youtube.com")
+            .header("X-Goog-AuthUser", "0")
+            .send_json(body)
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Ok(false);
+        }
+        let val: Value = resp
+            .body_mut()
+            .with_config()
+            .limit(4_000_000)
+            .read_json()
+            .map_err(|e| e.to_string())?;
+        let Some(base_url) = val["playbackTracking"]["videostatsPlaybackUrl"]["baseUrl"].as_str() else {
+            return Ok(false);
+        };
+        let Ok(mut parsed) = url::Url::parse(base_url) else {
+            return Ok(false);
+        };
+        let host = parsed.host_str().unwrap_or_default();
+        if parsed.scheme() != "https"
+            || !matches!(host, "s.youtube.com" | "www.youtube.com" | "music.youtube.com")
+            || parsed.path() != "/api/stats/playback"
+        {
+            return Ok(false);
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let cpn = &sha1_hex(format!("{nanos}:{vid}").as_bytes())[..16];
+        parsed
+            .query_pairs_mut()
+            .append_pair("cpn", cpn)
+            .append_pair("ver", "2")
+            .append_pair("c", "WEB_REMIX")
+            .append_pair("cver", "1.20251119.01.00");
+        let ping = agent
+            .get(parsed.as_str())
+            .header("Cookie", &cookie)
+            .header("Authorization", &auth_hdr)
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/")
+            .header("X-Goog-AuthUser", "0")
+            .call()
+            .map_err(|e| e.to_string())?;
+        Ok(ping.status().is_success())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 pub(crate) fn request(endpoint: &str, body: Value) -> Result<Value, String> {
     request_hl(endpoint, body, "en")
 }

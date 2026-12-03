@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import { fade } from 'svelte/transition';
   import { invoke, isTauri } from '@tauri-apps/api/core';
   import {
     Disc3,
@@ -315,7 +316,9 @@
 </script>
 
 <div class="imm-root" class:under-titlebar={hasTitlebar} class:has-pitch={pitchStudioOpen && !!songId} role="dialog" aria-modal="true" aria-label={t('全屏沉浸模式')}>
-  <div class="imm-bg" style:background-image={artwork ? `url("${artwork}")` : 'none'}></div>
+  {#key artwork}
+    <div class="imm-bg" in:fade={{ duration: 900 }} out:fade={{ duration: 900 }} style:background-image={artwork ? `url("${artwork}")` : 'none'}></div>
+  {/key}
   <div class="imm-scrim"></div>
 
   <header class="imm-top">
