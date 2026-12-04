@@ -193,6 +193,19 @@ fn call_rpc(
 }
 
 #[tauri::command]
+pub(crate) fn phone_start(app: AppHandle, phone: State<'_, Phone>) -> Result<Value, String> {
+    let (_input, status, ..) = ensure_bridge(&app, &phone)?;
+    let msg = json!({"message": "手机连接服务已开启，已配对设备可直接发现并连接"});
+    if let Ok(mut st) = status.lock() {
+        if st.is_null() || (st["type"] != "confirm" && st["code"].is_null()) {
+            *st = msg.clone();
+        }
+        return Ok(st.clone());
+    }
+    Ok(msg)
+}
+
+#[tauri::command]
 pub(crate) fn phone_open(app: AppHandle, phone: State<'_, Phone>) -> Result<Value, String> {
     let (input, status, ..) = ensure_bridge(&app, &phone)?;
     send(&input, json!({"open": true}))?;

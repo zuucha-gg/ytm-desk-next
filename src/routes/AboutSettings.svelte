@@ -44,7 +44,7 @@
   } | null>(null);
   let updateError = $state('');
   let updateInstallMsg = $state('');
-  const ver = $derived(version || '1.1.1');
+  const ver = $derived(version || '1.1.2');
 
   function toggleIncludePreview(next: boolean) {
     includePreview = next;
@@ -82,9 +82,25 @@
 
   const releases = [
     {
+      ver: '1.1.2',
+      date: '04 Dec 2026',
+      current: true,
+      sections: [
+        {
+          title: '1.1.2 体验打磨：液态玻璃、零黑屏渐变切歌、完整歌单分页与跨端队列同步',
+          items: [
+            '双端全新 iOS 26 液态玻璃主题与低 GPU 占用优化，切歌背景升级双槽平滑渐变过渡，彻底消除黑屏闪烁。',
+            '修复 PC 歌单仅加载前 91–100 首的问题，全面支持账号态完整分页加载与 MV 曲目保留。',
+            '修复手机连接电脑时无法显示 PC 待播队列的问题（放宽协议响应上限并支持自动刷新），共同收听访客端同步显示房主待播清单。',
+            'PC 端新增「启动时自动开启手机连接」开关与 YouTube 官方播放历史（Recap）上报；修复首页捷径保存、登录态个性化搜索、Android 资料库离线下载入口以及五语完整翻译。',
+          ],
+        },
+      ],
+    },
+    {
       ver: '1.1.1',
       date: '03 Dec 2026',
-      current: true,
+      current: false,
       sections: [
         {
           title: '1.1.1 体验升级：原版级搜索、双语原曲名、罗马音修正与预览版更新通道',
@@ -554,7 +570,7 @@
   <div class="about-card notes-card">
     <div class="notes-header">
       <strong>{t('版本更新日志与说明')}</strong>
-      <small>版本 {ver}</small>
+      <small>{t('版本')} {ver}</small>
     </div>
 
     {#each releases as rel (rel.ver)}
@@ -571,10 +587,10 @@
 
         {#each rel.sections as sec}
           <div class="release-sec">
-            <h4>{sec.title}</h4>
+            <h4>{t(sec.title)}</h4>
             <ul>
               {#each sec.items as item}
-                <li>{item}</li>
+                <li>{t(item)}</li>
               {/each}
             </ul>
           </div>

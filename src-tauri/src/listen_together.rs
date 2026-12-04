@@ -80,7 +80,7 @@ fn build_queue_json(queue_songs: &[Option<Song>]) -> Vec<Value> {
         .iter()
         .flatten()
         .filter(|s| valid_id(&s.id))
-        .take(50)
+        .take(200)
         .map(|s| snapshot_to_track_json(s, None))
         .collect()
 }

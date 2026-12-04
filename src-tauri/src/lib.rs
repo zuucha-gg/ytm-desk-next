@@ -277,6 +277,7 @@ pub fn run() {
                 scrobble::lastfm_finish,
                 scrobble::listening_sync_disconnect,
                 scrobble::listenbrainz_pull_recap,
+                phone::phone_start,
                 phone::phone_open,
                 phone::phone_status,
                 phone::phone_decide,

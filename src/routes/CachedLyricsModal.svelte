@@ -161,7 +161,7 @@
           <button class="pill-btn danger" type="button" disabled={clearingAll} onclick={() => void clearAll()}>
             确认清空
           </button>
-          <button class="pill-btn" type="button" onclick={() => (confirmClear = false)}>取消</button>
+          <button class="pill-btn" type="button" onclick={() => (confirmClear = false)}>{t('取消')}</button>
         {/if}
         <button class="icon" type="button" aria-label={t('关闭')} onclick={onclose}><X size={18} /></button>
       </div>

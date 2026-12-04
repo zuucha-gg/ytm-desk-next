@@ -254,7 +254,7 @@
   {:else if error}
     <div class="artist-status" role="alert">
       <p>{error}</p>
-      <button class="pill" onclick={() => onOpenArtist(artistTarget.id || artistTarget.name, !!artistTarget.id, artistTarget.videoId)}>重试</button>
+      <button class="pill" onclick={() => onOpenArtist(artistTarget.id || artistTarget.name, !!artistTarget.id, artistTarget.videoId)}>{t('重试')}</button>
     </div>
   {:else if data}
     <!-- Hero Banner matching Limusic screenshot 1 -->
@@ -287,18 +287,18 @@
             {#if moreMenuOpen}
               <div class="artist-more-pop" role="menu">
                 {#if topSongItems.length}
-                  <button onclick={() => { moreMenuOpen = false; onQueueSongs(topSongItems, 'play', 0, false); }}>顺序播放热门歌曲</button>
+                  <button onclick={() => { moreMenuOpen = false; onQueueSongs(topSongItems, 'play', 0, false); }}>{t('顺序播放热门歌曲')}</button>
                 {/if}
                 <button onclick={() => {
                   moreMenuOpen = false;
                   void navigator.clipboard.writeText(`https://music.youtube.com/channel/${data!.id}`);
-                }}>复制歌手主页链接</button>
+                }}>{t('复制歌手主页链接')}</button>
                 <button onclick={() => {
                   moreMenuOpen = false;
                   window.open(`https://music.youtube.com/channel/${data!.id}`, '_blank');
-                }}>在 YouTube Music 打开</button>
+                }}>{t('在 YouTube Music 打开')}</button>
                 {#if onBlockArtist}
-                  <button class="danger" onclick={() => { moreMenuOpen = false; onBlockArtist?.(data!.name); }}>屏蔽该歌手</button>
+                  <button class="danger" onclick={() => { moreMenuOpen = false; onBlockArtist?.(data!.name); }}>{t('屏蔽该歌手')}</button>
                 {/if}
               </div>
             {/if}

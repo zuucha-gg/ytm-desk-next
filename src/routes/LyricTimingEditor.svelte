@@ -313,7 +313,7 @@
         }}
       />
       <button class="te-chip" onclick={() => shiftAll(-0.5)}><RotateCcw size={12} /> {t('整体 −0.5s')}</button>
-      <button class="te-chip" onclick={() => shiftAll(0.5)}>整体 +0.5s</button>
+      <button class="te-chip" onclick={() => shiftAll(0.5)}>{t('整体 +0.5s')}</button>
       <button class="te-chip" onclick={exportLrcFile}><Download size={13} /> {t('导出 .lrc')}</button>
       {#if statusNote}<span class="te-status">{statusNote}</span>{/if}
     </div>
@@ -322,8 +322,8 @@
       <div class="te-import">
         <textarea bind:value={rawDraft} rows={7} placeholder={t('在此粘贴纯文本歌词（一行一句）或已有 LRC 内容…')}></textarea>
         <div class="te-import-actions">
-          <button class="te-btn" onclick={() => (importOpen = false)}>取消</button>
-          <button class="te-btn primary" onclick={() => importPlainOrLrc(rawDraft)}>解析并载入行列表</button>
+          <button class="te-btn" onclick={() => (importOpen = false)}>{t('取消')}</button>
+          <button class="te-btn primary" onclick={() => importPlainOrLrc(rawDraft)}>{t('解析并载入行列表')}</button>
         </div>
       </div>
     {:else}

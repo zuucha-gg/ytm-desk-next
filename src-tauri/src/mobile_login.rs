@@ -228,6 +228,12 @@ pub async fn account_collection(app: AppHandle, id: String) -> Result<Vec<crate:
     if clean.is_empty() {
         return Err("合辑 ID 为空".into());
     }
+    // Prefer authenticated YouTube Music browse API with full continuation pagination
+    if let Ok(tracks) = crate::discovery::collection_tracks(app.clone(), clean.to_owned()).await {
+        if !tracks.is_empty() {
+            return Ok(tracks);
+        }
+    }
     let url = if clean == "LM" || clean == "VLLM" {
         "https://music.youtube.com/playlist?list=LM".to_string()
     } else if let Some(pl) = clean.strip_prefix("VL") {

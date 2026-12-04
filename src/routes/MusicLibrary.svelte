@@ -42,7 +42,8 @@
   });
 
   function cachedRows(key:string):Item[]{
-    try {const rows=JSON.parse(localStorage.getItem('browser-library:'+key)??'[]');return Array.isArray(rows)?rows:[]}
+    const prefix = key === 'lists' ? 'browser-library:' : 'browser-library-v3:';
+    try {const rows=JSON.parse(localStorage.getItem(prefix+key)??'[]');return Array.isArray(rows)?rows:[]}
     catch {return []}
   }
   const playlistKey = 'desktop-local-playlists';
@@ -141,7 +142,7 @@
       if(!tracks.length){
         tracks=await invoke<Item[]>('account_collection',{id:item.kind==='album'?item.id:'VL'+id});
       }
-      if(tracks.length){try{localStorage.setItem('browser-library:'+id,JSON.stringify(tracks))}catch{}}
+      if(tracks.length){try{localStorage.setItem('browser-library-v3:'+id,JSON.stringify(tracks))}catch{}}
       if(!tracks.length)message='没有读取到曲目。';
     }catch(e){message=String(e)}
     finally{pending=false}
@@ -167,16 +168,16 @@
   {:else if tab === 'stats'}
     <ListeningStats/>
   {:else if local}
-    <button onclick={closeLocal}>‹ 返回</button>
+    <button onclick={closeLocal}>{t('‹ 返回')}</button>
     <div class="selection-header"><span class="playlist-glow" aria-hidden="true"><Artwork item={local.tracks.find(track=>track.cover)}/></span><h2>{local.name}</h2></div>
     <form class="local-actions" onsubmit={editList}>
       <input aria-label="歌单名称" maxlength="80" bind:value={name} required/>
       <button type="submit">{t('重命名')}</button>
-      <button type="button" disabled={!currentSong || local.tracks.some(track => track.id === currentSong?.id)} onclick={addCurrent}>添加当前歌曲</button>
-      <button type="button" onclick={() => confirmDelete = true}>删除歌单</button>
+      <button type="button" disabled={!currentSong || local.tracks.some(track => track.id === currentSong?.id)} onclick={addCurrent}>{t('添加当前歌曲')}</button>
+      <button type="button" onclick={() => confirmDelete = true}>{t('删除歌单')}</button>
       {#if confirmDelete}
         <button type="button" onclick={() => { if (storeLists(localLists.filter(list => list.id !== localId))) closeLocal(); }}>确认删除「{local.name}」</button>
-        <button type="button" onclick={() => confirmDelete = false}>取消</button>
+        <button type="button" onclick={() => confirmDelete = false}>{t('取消')}</button>
       {/if}
     </form>
     {#if local.tracks.length}{@render collectionActions(local.tracks)}{/if}
@@ -193,11 +194,11 @@
           <button disabled={index === local.tracks.length - 1} aria-label={'下移 ' + item.title} onclick={() => moveTrack(index,1)}>↓</button>
           <button aria-label={'移除 ' + item.title} onclick={() => saveTracks(local?.tracks.filter(track => track.id !== item.id) ?? [])}>×</button>
         </li>
-      {:else}<li>这是空歌单。</li>{/each}
+      {:else}<li>{t('这是空歌单。')}</li>{/each}
     </ol>
   {:else if selection}
-    <button disabled={pending} onclick={()=>{selection=null;message=''}}>‹ 返回</button>
-    {#if selection.kind==='playlist'}<button disabled={pending} onclick={()=>selection&&choose(selection,true)}>用登录会话读取曲目</button>{/if}
+    <button disabled={pending} onclick={()=>{selection=null;message=''}}>{t('‹ 返回')}</button>
+    {#if selection.kind==='playlist'}<button disabled={pending} onclick={()=>selection&&choose(selection,true)}>{t('用登录会话读取曲目')}</button>{/if}
     <div class="selection-header">
       <span class="playlist-glow" aria-hidden="true"><Artwork item={selectionArt??selection}/></span>
       <span class="selection-cover"><Artwork item={selectionArt?.cover ? selectionArt : selection} fallback={selectionArt?.cover ? selection : tracks.find(item=>item.cover)} eager /></span>

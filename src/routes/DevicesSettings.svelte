@@ -45,6 +45,8 @@
     discovered = [],
     discovering = false,
     listenTogetherRole = 'none',
+    autoStartPhone = false,
+    setAutoStartPhone,
     pairPhone,
     decidePhone,
     discoverRemote,
@@ -61,6 +63,8 @@
     discovered?: DiscoveredDevice[];
     discovering?: boolean;
     listenTogetherRole?: string;
+    autoStartPhone?: boolean;
+    setAutoStartPhone?: (enabled: boolean) => Promise<void> | void;
     pairPhone: () => Promise<void> | void;
     decidePhone: (request: number, allow: boolean) => Promise<void> | void;
     discoverRemote: () => Promise<void> | void;
@@ -116,6 +120,22 @@
     <p class="devices-desc">
       {t('在手机或另一台电脑上扫描局域网设备后，即可发现本机并请求配对控制播放。')}
     </p>
+    {#if setAutoStartPhone}
+      <div class="auto-phone-row">
+        <span>
+          <strong>{t('启动时自动开启手机连接')}</strong>
+          <small>{t('打开电脑端后自动启动局域网被控服务，已配对手机可直接发现并连接。')}</small>
+        </span>
+        <label class="switch">
+          <input
+            type="checkbox"
+            checked={autoStartPhone}
+            onchange={e => void setAutoStartPhone?.(e.currentTarget.checked)}
+          />
+          <span></span>
+        </label>
+      </div>
+    {/if}
 
     {#if phoneStatus?.type === 'confirm' && phoneStatus.request !== undefined}
       {@const request = phoneStatus.request}
@@ -229,8 +249,8 @@
         </div>
 
         <div class="handoff-row">
-          <button class="pill" onclick={() => void transferToRemote()}>把电脑当前歌曲转到该设备</button>
-          <button class="pill" onclick={() => void transferToPc()}>接力回本电脑续播</button>
+          <button class="pill" onclick={() => void transferToRemote()}>{t('把电脑当前歌曲转到该设备')}</button>
+          <button class="pill" onclick={() => void transferToPc()}>{t('接力回本电脑续播')}</button>
         </div>
 
         {#if remoteStatus?.queue?.items && remoteStatus.queue.items.length > 0}
@@ -420,6 +440,68 @@
     margin: 0;
     font-size: 13px;
     color: var(--muted);
+  }
+  .auto-phone-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--surface-soft, rgba(255, 255, 255, 0.04));
+    border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+    cursor: pointer;
+  }
+  .auto-phone-row span {
+    display: grid;
+    gap: 2px;
+  }
+  .auto-phone-row strong {
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+  .auto-phone-row small {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .auto-phone-row .switch {
+    position: relative;
+    display: inline-block;
+    width: 40px;
+    height: 22px;
+    flex: 0 0 auto;
+    cursor: pointer;
+  }
+  .auto-phone-row .switch input {
+    opacity: 0;
+    width: 0;
+    height: 0;
+  }
+  .auto-phone-row .switch span {
+    position: absolute;
+    inset: 0;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    transition: background 0.18s ease, border-color 0.18s ease;
+  }
+  .auto-phone-row .switch span::before {
+    content: '';
+    position: absolute;
+    left: 2px;
+    top: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #fff;
+    transition: transform 0.18s ease;
+  }
+  .auto-phone-row .switch input:checked + span {
+    background: var(--accent, #1ed760);
+    border-color: transparent;
+  }
+  .auto-phone-row .switch input:checked + span::before {
+    transform: translateX(18px);
   }
   .remote-err {
     margin: 0;

@@ -135,10 +135,25 @@ fn sha1_hex(input: &[u8]) -> String {
     format!("{:08x}{:08x}{:08x}{:08x}{:08x}", h[0], h[1], h[2], h[3], h[4])
 }
 
-fn ytm_auth_headers(app: &tauri::AppHandle) -> Option<(String, String)> {
-    use tauri::Manager;
-    let win = app.get_webview_window("account").or_else(|| app.get_webview_window("main"))?;
-    let cookies = win.cookies_for_url("https://music.youtube.com/".parse().ok()?).ok()?;
+static YTM_AUTH_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(String, String, std::time::Instant)>>,
+> = std::sync::OnceLock::new();
+
+fn build_sapisid_auth(cookie: String, sid: &str) -> Option<(String, String)> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let origin = "https://music.youtube.com";
+    let hash = sha1_hex(format!("{ts} {sid} {origin}").as_bytes());
+    let auth = format!("SAPISIDHASH {ts}_{hash} SAPISID1PHASH {ts}_{hash} SAPISID3PHASH {ts}_{hash}");
+    Some((cookie, auth))
+}
+
+fn extract_cookies_from_window(win: &tauri::WebviewWindow) -> Option<(String, String)> {
+    let cookies = win
+        .cookies_for_url("https://music.youtube.com/".parse().ok()?)
+        .ok()?;
     let mut sapisid: Option<String> = None;
     let mut pairs = Vec::new();
     for c in &cookies {
@@ -155,14 +170,65 @@ fn ytm_auth_headers(app: &tauri::AppHandle) -> Option<(String, String)> {
     if pairs.is_empty() {
         return None;
     }
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    let origin = "https://music.youtube.com";
-    let hash = sha1_hex(format!("{ts} {sid} {origin}").as_bytes());
-    let auth = format!("SAPISIDHASH {ts}_{hash} SAPISID1PHASH {ts}_{hash} SAPISID3PHASH {ts}_{hash}");
-    Some((pairs.join("; "), auth))
+    Some((pairs.join("; "), sid))
+}
+
+fn ytm_auth_headers(app: &tauri::AppHandle) -> Option<(String, String)> {
+    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+    let cache = YTM_AUTH_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cookie, sid, fetched_at)) = guard.as_ref() {
+            if fetched_at.elapsed() < Duration::from_secs(900) {
+                return build_sapisid_auth(cookie.clone(), sid);
+            }
+        }
+    }
+    for label in ["music-account", "account-home", "ytm-web", "account-collection", "main"] {
+        if let Some(win) = app.get_webview_window(label) {
+            if let Some((cookie, sid)) = extract_cookies_from_window(&win) {
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = Some((cookie.clone(), sid.clone(), std::time::Instant::now()));
+                }
+                return build_sapisid_auth(cookie, &sid);
+            }
+        }
+    }
+    // Probe persisted WebView2 `music-account` profile when no account window is open
+    let dir = app.path().app_local_data_dir().ok()?.join("music-account");
+    if !dir.is_dir() {
+        return None;
+    }
+    if let Some(old) = app.get_webview_window("ytm-auth-probe") {
+        let _ = old.close();
+    }
+    let url = "https://music.youtube.com/robots.txt".parse().ok()?;
+    let win = WebviewWindowBuilder::new(app, "ytm-auth-probe", WebviewUrl::External(url))
+        .visible(false)
+        .focused(false)
+        .data_directory(dir)
+        .on_navigation(|u| {
+            u.scheme() == "https"
+                && u.host_str()
+                    .is_some_and(|h| h == "music.youtube.com" || h.ends_with(".youtube.com"))
+        })
+        .build()
+        .ok()?;
+    let mut found = None;
+    for _ in 0..15 {
+        if let Some(pair) = extract_cookies_from_window(&win) {
+            found = Some(pair);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = win.close();
+    if let Some((cookie, sid)) = found {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((cookie.clone(), sid.clone(), std::time::Instant::now()));
+        }
+        return build_sapisid_auth(cookie, &sid);
+    }
+    None
 }
 
 pub(crate) fn request_hl_authed(
@@ -188,8 +254,10 @@ pub(crate) fn request_hl_authed(
             .header("Cookie", cookie)
             .header("Authorization", auth_hdr)
             .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/")
             .header("X-Origin", "https://music.youtube.com")
             .header("X-Goog-AuthUser", "0")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .send_json(req_body)
         {
             if let Ok(val) = resp.body_mut().with_config().limit(8_000_000).read_json::<Value>() {
@@ -722,9 +790,9 @@ pub async fn search_unified(
     }
     let k = kind.unwrap_or_else(|| "all".into());
     let lang = hl.unwrap_or_else(|| "zh-CN".into());
-    let auth = ytm_auth_headers(&app);
 
     tauri::async_runtime::spawn_blocking(move || {
+        let auth = ytm_auth_headers(&app);
         let mut out = SearchPageResult::default();
         if let Some(token) = cont {
             let j = request_hl_authed("search", json!({"continuation": token}), &lang, auth.as_ref())?;
@@ -896,34 +964,162 @@ pub async fn discover_cards(query: String, kind: String) -> Result<Vec<Item>, St
 }
 
 #[tauri::command]
-pub async fn collection_tracks(id: String) -> Result<Vec<Item>, String> {
-    Ok(collection_details(id).await?.tracks)
+pub async fn collection_tracks(app: tauri::AppHandle, id: String) -> Result<Vec<Item>, String> {
+    Ok(collection_details(app, id).await?.tracks)
 }
 
 #[tauri::command]
-pub async fn collection_details(id: String) -> Result<CollectionDetails, String> {
-    if !(id.starts_with("VL") || id.starts_with("MPRE"))
-        || id.len() > 180
-        || !id
+pub async fn collection_details(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<CollectionDetails, String> {
+    let trimmed = id.trim();
+    let browse_id = if trimmed == "LM" {
+        "VLLM".to_owned()
+    } else if trimmed.starts_with("PL") || trimmed.starts_with("OLAK") || trimmed.starts_with("RD") {
+        format!("VL{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    if !(browse_id.starts_with("VL") || browse_id.starts_with("MPRE"))
+        || browse_id.len() > 180
+        || !browse_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
         return Err("无效的合辑".into());
     }
+    let auth = ytm_auth_headers(&app);
     tauri::async_runtime::spawn_blocking(move || {
-        let j = request("browse", json!({"browseId":id}))?;
-        Ok(collection_from_response(&j))
+        let j = request_hl_authed("browse", json!({"browseId": &browse_id}), "zh-CN", auth.as_ref())
+            .or_else(|_| request("browse", json!({"browseId": &browse_id})))?;
+        let (mut details, header_artist) = collection_from_response_with_artist(&j);
+        let mut next_token = find_collection_continuation(&j);
+        let mut seen_tokens = std::collections::HashSet::new();
+        let mut pages = 0usize;
+        while let Some(tok) = next_token.take() {
+            if pages >= 25 || !seen_tokens.insert(tok.clone()) {
+                break;
+            }
+            let Ok(page) = request_hl_authed(
+                "browse",
+                json!({"continuation": tok}),
+                "zh-CN",
+                auth.as_ref(),
+            ) else {
+                break;
+            };
+            let more = extract_collection_tracks(&page, &header_artist);
+            if more.is_empty() {
+                break;
+            }
+            details.tracks.extend(more);
+            next_token = find_collection_continuation(&page);
+            pages += 1;
+        }
+        Ok(details)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-fn collection_from_response(j: &Value) -> CollectionDetails {
+fn find_token_in_node(node: &Value) -> Option<String> {
+    let mut found = None;
+    visit(node, "continuationCommand", &mut |c| {
+        if found.is_none() {
+            if let Some(tok) = c["token"].as_str().filter(|s| !s.is_empty()) {
+                found = Some(tok.to_owned());
+            }
+        }
+    });
+    if found.is_some() {
+        return found;
+    }
+    visit(node, "nextContinuationData", &mut |d| {
+        if found.is_none() {
+            if let Some(tok) = d["continuation"].as_str().filter(|s| !s.is_empty()) {
+                found = Some(tok.to_owned());
+            }
+        }
+    });
+    found
+}
+
+fn find_collection_continuation(root: &Value) -> Option<String> {
+    let mut found = None;
+    for key in [
+        "musicPlaylistShelfRenderer",
+        "musicShelfRenderer",
+        "musicPlaylistShelfContinuation",
+        "musicShelfContinuation",
+        "appendContinuationItemsAction",
+    ] {
+        visit(root, key, &mut |s| {
+            if found.is_none() {
+                found = find_token_in_node(s);
+            }
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    visit(root, "continuationItemRenderer", &mut |r| {
+        if found.is_none() {
+            found = find_token_in_node(r);
+        }
+    });
+    found
+}
+
+fn extract_collection_tracks(j: &Value, header_artist: &str) -> Vec<Item> {
+    let mut tracks = Vec::new();
+    let mut push_rows = |rows: &Value| {
+        for mut track in items(rows)
+            .into_iter()
+            .filter(|i| i.kind == "song" || i.kind == "video")
+        {
+            if !header_artist.is_empty()
+                && (track.detail.trim().is_empty()
+                    || track.detail.trim().ends_with("次播放")
+                    || track.detail.trim().ends_with("plays")
+                    || track.detail.trim().contains(':'))
+            {
+                if track.detail.trim().is_empty() {
+                    track.detail = header_artist.to_owned();
+                } else if !track.detail.contains(header_artist) {
+                    track.detail = format!("{header_artist} • {}", track.detail.trim());
+                }
+            }
+            tracks.push(track);
+        }
+    };
+    for key in [
+        "musicPlaylistShelfRenderer",
+        "musicShelfRenderer",
+        "musicPlaylistShelfContinuation",
+        "musicShelfContinuation",
+    ] {
+        visit(j, key, &mut |s| push_rows(&s["contents"]));
+    }
+    visit(j, "appendContinuationItemsAction", &mut |a| {
+        push_rows(&a["continuationItems"])
+    });
+    tracks
+}
+
+fn collection_from_response_with_artist(j: &Value) -> (CollectionDetails, String) {
     let (mut cover, mut cover_alternatives) = (String::new(), Vec::new());
     let mut header_artist = String::new();
-    for key in ["musicResponsiveHeaderRenderer", "musicDetailHeaderRenderer", "musicImmersiveHeaderRenderer", "musicEditablePlaylistDetailHeaderRenderer"] {
+    for key in [
+        "musicResponsiveHeaderRenderer",
+        "musicDetailHeaderRenderer",
+        "musicImmersiveHeaderRenderer",
+        "musicEditablePlaylistDetailHeaderRenderer",
+    ] {
         visit(j, key, &mut |header| {
-            let h = if key == "musicEditablePlaylistDetailHeaderRenderer" && header.get("header").is_some() {
+            let h = if key == "musicEditablePlaylistDetailHeaderRenderer"
+                && header.get("header").is_some()
+            {
                 &header["header"]["musicDetailHeaderRenderer"]
             } else {
                 header
@@ -943,7 +1139,22 @@ fn collection_from_response(j: &Value) -> CollectionDetails {
                     let parts: Vec<&str> = sub
                         .split(['•', '·'])
                         .map(str::trim)
-                        .filter(|p| !p.is_empty() && !matches!(*p, "Album" | "EP" | "Single" | "Playlist" | "专辑" | "单曲" | "播放列表" | "合辑") && !p.ends_with("年") && !p.chars().all(|c| c.is_ascii_digit()))
+                        .filter(|p| {
+                            !p.is_empty()
+                                && !matches!(
+                                    *p,
+                                    "Album"
+                                        | "EP"
+                                        | "Single"
+                                        | "Playlist"
+                                        | "专辑"
+                                        | "单曲"
+                                        | "播放列表"
+                                        | "合辑"
+                                )
+                                && !p.ends_with("年")
+                                && !p.chars().all(|c| c.is_ascii_digit())
+                        })
                         .collect();
                     if let Some(first) = parts.first() {
                         header_artist = (*first).to_owned();
@@ -952,27 +1163,15 @@ fn collection_from_response(j: &Value) -> CollectionDetails {
             }
         });
     }
-    let mut tracks = Vec::new();
-    for key in ["musicPlaylistShelfRenderer", "musicShelfRenderer"] {
-        visit(j, key, &mut |s| {
-            for mut track in items(&s["contents"]).into_iter().filter(|i| i.kind == "song") {
-                if !header_artist.is_empty()
-                    && (track.detail.trim().is_empty()
-                        || track.detail.trim().ends_with("次播放")
-                        || track.detail.trim().ends_with("plays")
-                        || track.detail.trim().contains(':'))
-                {
-                    if track.detail.trim().is_empty() {
-                        track.detail = header_artist.clone();
-                    } else if !track.detail.contains(&header_artist) {
-                        track.detail = format!("{header_artist} • {}", track.detail.trim());
-                    }
-                }
-                tracks.push(track);
-            }
-        });
-    }
-    CollectionDetails { cover, cover_alternatives, tracks }
+    let tracks = extract_collection_tracks(j, &header_artist);
+    (
+        CollectionDetails {
+            cover,
+            cover_alternatives,
+            tracks,
+        },
+        header_artist,
+    )
 }
 
 #[allow(dead_code)]

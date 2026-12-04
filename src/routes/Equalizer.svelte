@@ -241,23 +241,23 @@
       </div>
       <div>
         <div class="eq-title-row">
-          <h4 class="eq-title">10 频段专业均衡器</h4>
+          <h4 class="eq-title">{t('10 频段专业均衡器')}</h4>
           <span class="eq-state-chip" class:chip-on={profile.enabled}>
             {profile.enabled ? '已启用' : '已旁通'}
           </span>
         </div>
-        <p class="eq-subtitle">31 Hz - 16 kHz 频段精细微调，支持实时频谱曲线</p>
+        <p class="eq-subtitle">{t('31 Hz - 16 kHz 频段精细微调，支持实时频谱曲线')}</p>
       </div>
     </div>
 
     <div class="eq-header-actions">
-      <label class="eq-switch-label" title="开启后增益过大时自动压缩避免数码爆音">
+      <label class="eq-switch-label" title={t('开启后增益过大时自动压缩避免数码爆音')}>
         <input
           type="checkbox"
           checked={profile.headroom}
           onchange={e => commit({ ...profile, headroom: e.currentTarget.checked })}
         />
-        <span class="switch-title">防破音余量</span>
+        <span class="switch-title">{t('防破音余量')}</span>
       </label>
 
       <button
@@ -280,7 +280,7 @@
       <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
         <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/>
       </svg>
-      <span>当前正在使用兼容播放，均衡器将在原生或 libmpv 音频恢复时生效。</span>
+      <span>{t('当前正在使用兼容播放，均衡器将在原生或 libmpv 音频恢复时生效。')}</span>
     </div>
   {/if}
 
@@ -288,13 +288,13 @@
   <div class="eq-master-bar">
     <div class="eq-master-item">
       <div class="master-label-row">
-        <span class="master-name">前级增益 (Preamp)</span>
+        <span class="master-name">{t('前级增益 (Preamp)')}</span>
         <button
           type="button"
           class="val-chip"
           class:chip-boost={profile.preamp > 0}
           class:chip-cut={profile.preamp < 0}
-          title="双击恢复 0 dB"
+          title={t('双击恢复 0 dB')}
           ondblclick={() => commit({ ...profile, preamp: 0 })}
         >
           {profile.preamp > 0 ? '+' : ''}{profile.preamp} dB
@@ -315,11 +315,11 @@
 
     <div class="eq-master-item">
       <div class="master-label-row">
-        <span class="master-name">立体声平衡 (Balance)</span>
+        <span class="master-name">{t('立体声平衡 (Balance)')}</span>
         <button
           type="button"
           class="val-chip"
-          title="双击恢复居中"
+          title={t('双击恢复居中')}
           ondblclick={() => commit({ ...profile, balance: 0 })}
         >
           {profile.balance === 0
@@ -408,7 +408,7 @@
   <!-- AutoEQ Headphone Calibration -->
   <div class="autoeq-box">
     <div class="autoeq-head">
-      <strong>AutoEQ 耳机频响校准</strong>
+      <strong>{t('AutoEQ 耳机频响校准')}</strong>
       <div class="autoeq-quick">
         {#each builtInAutoEq as hp (hp.name)}
           <button
@@ -425,7 +425,7 @@
     <form class="autoeq-form" onsubmit={e => { e.preventDefault(); void searchAutoEq(); }}>
       <input
         type="text"
-        placeholder="在线搜索 AutoEQ 耳机型号（如 HD 650 / IE 600 / AirPods）..."
+        placeholder={t('在线搜索 AutoEQ 耳机型号（如 HD 650 / IE 600 / AirPods）...')}
         bind:value={autoEqQuery}
       />
       <button type="submit" class="preset-pill" disabled={autoEqBusy || !autoEqQuery.trim()}>
@@ -448,7 +448,7 @@
 
     <!-- Custom Slot Selector -->
     <div class="slot-group">
-      <span class="slot-title">用户槽位:</span>
+      <span class="slot-title">{t('用户槽位:')}</span>
       {#each [1, 2, 3] as s}
         <button
           type="button"
@@ -459,7 +459,7 @@
           {s}
         </button>
       {/each}
-      <button type="button" class="slot-action-btn" onclick={saveSlot} title="保存当前设置到该槽位">
+      <button type="button" class="slot-action-btn" onclick={saveSlot} title={t('保存当前设置到该槽位')}>
         保存
       </button>
     </div>
@@ -475,7 +475,7 @@
           type="button"
           class="fader-val"
           class:val-active={gain !== 0}
-          title="双击恢复 0 dB"
+          title={t('双击恢复 0 dB')}
           ondblclick={() => updateBand(index, 0)}
           onclick={() => updateBand(index, 0)}
         >
@@ -484,7 +484,7 @@
 
         <!-- Vertical Slider Track Container -->
         <div class="fader-track-wrap">
-          <div class="fader-center-mark" title="0 dB 中心线"></div>
+          <div class="fader-center-mark" title={t('0 dB 中心线')}></div>
           <input
             type="range"
             min="-12"

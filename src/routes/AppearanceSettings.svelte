@@ -88,14 +88,14 @@
       <label class="setting-row"><strong>{t(label)}</strong>
         <select value={appearance[field]} onchange={e=>change({...appearance,[field]:e.currentTarget.value})}>
           <option value="system">{t('系统默认')}</option>
-          <option value="pingfang">思源黑体 / 苹方</option>
-          <option value="rounded">圆润字体 (幼圆)</option>
-          <option value="songti">典雅宋体 / 明朝</option>
-          <option value="kaiti">手写楷体</option>
-          <option value="serif">Georgia 衬线</option>
-          <option value="magazine">杂志衬线 (Times / Playfair)</option>
-          <option value="mono">等宽终端 (Cascadia / Consolas)</option>
-          <option value="sans">Arial 无衬线</option>
+          <option value="pingfang">{t('思源黑体 / 苹方')}</option>
+          <option value="rounded">{t('圆润字体 (幼圆)')}</option>
+          <option value="songti">{t('典雅宋体 / 明朝')}</option>
+          <option value="kaiti">{t('手写楷体')}</option>
+          <option value="serif">{t('Georgia 衬线')}</option>
+          <option value="magazine">{t('杂志衬线 (Times / Playfair)')}</option>
+          <option value="mono">{t('等宽终端 (Cascadia / Consolas)')}</option>
+          <option value="sans">{t('Arial 无衬线')}</option>
           {#each localFonts as font (font.id)}<option value={font.id}>{font.name}</option>{/each}<option value="custom">{t('输入字体名称')}</option>
         </select>
       </label>

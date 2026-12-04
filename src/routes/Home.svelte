@@ -161,13 +161,48 @@
 
   // Shortcuts (pinned quick cards)
   const shortcutsKey = 'next-home-shortcuts';
+  const legacyShortcutsKey = 'home-shortcuts-v1';
   let shortcuts = $state<Card[]>([]);
   let pickingShortcut = $state(false);
 
+  function loadStoredShortcuts(): Card[] {
+    const out: Card[] = [];
+    const seen = new Set<string>();
+    for (const key of [shortcutsKey, legacyShortcutsKey]) {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(key) ?? '[]');
+        if (!Array.isArray(parsed)) continue;
+        for (const item of parsed) {
+          if (typeof item?.id === 'string' && typeof item?.title === 'string' && !seen.has(item.id)) {
+            seen.add(item.id);
+            out.push({
+              id: item.id,
+              kind: typeof item.kind === 'string' ? item.kind : 'song',
+              title: item.title,
+              detail: typeof item.detail === 'string' ? item.detail : '',
+              cover: typeof item.cover === 'string' ? item.cover : '',
+              ...(Array.isArray(item.coverAlternatives) ? { coverAlternatives: item.coverAlternatives } : {}),
+            });
+          }
+        }
+      } catch {}
+    }
+    return out.slice(0, 12);
+  }
+
   function persistShortcuts(next: Card[]) {
-    shortcuts = next.slice(0, 12);
+    const clean = next.slice(0, 12).map(c => ({
+      id: c.id,
+      kind: c.kind || 'song',
+      title: c.title,
+      detail: c.detail || '',
+      cover: c.cover || '',
+      ...(c.coverAlternatives?.length ? { coverAlternatives: [...c.coverAlternatives] } : {}),
+    }));
+    shortcuts = clean;
     try {
-      localStorage.setItem(shortcutsKey, JSON.stringify(shortcuts));
+      localStorage.setItem(shortcutsKey, JSON.stringify(clean));
+      localStorage.removeItem(legacyShortcutsKey);
     } catch {}
   }
 
@@ -747,13 +782,17 @@
       userAlias = localStorage.getItem(aliasKey) ?? '';
     } catch {}
     try {
-      const savedShortcuts = JSON.parse(localStorage.getItem(shortcutsKey) ?? '[]');
-      if (Array.isArray(savedShortcuts)) {
-        shortcuts = savedShortcuts.filter(
-          (c): c is Card => typeof c?.id === 'string' && typeof c?.title === 'string'
-        );
+      const merged = loadStoredShortcuts();
+      shortcuts = merged;
+      if (localStorage.getItem(legacyShortcutsKey)) {
+        localStorage.setItem(shortcutsKey, JSON.stringify(merged));
+        localStorage.removeItem(legacyShortcutsKey);
       }
     } catch {}
+    const onShortcutsSync = () => {
+      shortcuts = loadStoredShortcuts();
+    };
+    window.addEventListener('ytm-shortcuts-updated', onShortcutsSync);
     try {
       const saved = JSON.parse(localStorage.getItem(layoutKey) ?? '{}');
       const names = (value: unknown): string[] =>
@@ -789,6 +828,7 @@
     });
     return () => {
       live = false;
+      window.removeEventListener('ytm-shortcuts-updated', onShortcutsSync);
     };
   });
 
@@ -868,7 +908,7 @@
     detailError = '';
     try {
       const cached: Card[] = JSON.parse(
-        localStorage.getItem('browser-library:' + c.id.replace(/^VL/, '')) ?? '[]'
+        localStorage.getItem('browser-library-v3:' + c.id.replace(/^VL/, '')) ?? '[]'
       );
       let rows = cached;
       const isPrivateOrLiked = /^V?LLM$/i.test(c.id);
@@ -886,11 +926,11 @@
         const accountRows = await invoke<Card[]>('account_collection', { id: c.id });
         if (t !== token) return;
         rows = accountRows;
-        if (rows.length) {
-          try {
-            localStorage.setItem('browser-library:' + c.id.replace(/^VL/, ''), JSON.stringify(rows));
-          } catch {}
-        }
+      }
+      if (rows.length) {
+        try {
+          localStorage.setItem('browser-library-v3:' + c.id.replace(/^VL/, ''), JSON.stringify(rows));
+        } catch {}
       }
       if (t === token)
         tracks = rows.map(song => ({
@@ -1232,7 +1272,7 @@
       class="tile-menu-btn"
       class:open={openMenuId === c.id}
       class:pinned={isPinnedShortcut(c.id)}
-      title="更多操作"
+      title={t('更多操作')}
       aria-label={'更多操作 ' + c.title}
       aria-expanded={openMenuId === c.id}
       onclick={e => {
@@ -1257,11 +1297,11 @@
         {#if isSingleTrackCard(c) || c.kind === 'playlist' || c.kind === 'album'}
           <button role="menuitem" onclick={() => void queueCard(c, 'next')}>
             <Play size={13} />
-            <span>下一首播放</span>
+            <span>{t('下一首播放')}</span>
           </button>
           <button role="menuitem" onclick={() => void queueCard(c, 'append')}>
             <ListPlus size={13} />
-            <span>加入待播清单</span>
+            <span>{t('加入待播清单')}</span>
           </button>
         {/if}
         {#if onfavorite && isSingleTrackCard(c)}
@@ -1316,11 +1356,11 @@
     </header>
     {#if jump && current}<TrackJump />{/if}
     {#if loading}
-      <p>正在加载曲目…</p>
+      <p>{t('正在加载曲目…')}</p>
     {:else if detailError}
-      <p role="alert">{detailError} <button onclick={() => detail && choose(detail)}>重试</button></p>
+      <p role="alert">{detailError} <button onclick={() => detail && choose(detail)}>{t('重试')}</button></p>
     {:else if !tracks.length}
-      <p>此合辑暂无可用曲目。</p>
+      <p>{t('此合辑暂无可用曲目。')}</p>
     {:else}
       <CollectionActions
         {busy}
@@ -1377,7 +1417,7 @@
       <div class="hero-left">
         <button
           class="hero-avatar"
-          title="点击设置首页昵称"
+          title={t('点击设置首页昵称')}
           onclick={() => {
             aliasDraft = userAlias;
             editingAlias = !editingAlias;
@@ -1401,13 +1441,13 @@
           >
             <input
               type="text"
-              placeholder="输入昵称（留空取消）"
+              placeholder={t('输入昵称（留空取消）')}
               bind:value={aliasDraft}
               maxlength="32"
               aria-label="首页昵称"
             />
             <button class="pill" type="submit">{t('确定')}</button>
-            <button class="pill" type="button" onclick={() => (editingAlias = false)}>取消</button>
+            <button class="pill" type="button" onclick={() => (editingAlias = false)}>{t('取消')}</button>
           </form>
         {:else}
           <h1 class="hero-greeting">{greetingText}</h1>
@@ -1416,7 +1456,7 @@
 
       <div class="hero-actions">
         {#if onhistory}
-          <button class="icon-circle" title="最近播放" aria-label="最近播放" onclick={onhistory}>
+          <button class="icon-circle" title={t('最近播放')} aria-label="最近播放" onclick={onhistory}>
             <History size={18} />
           </button>
         {/if}
@@ -1431,7 +1471,7 @@
           </button>
           <button
             class="icon-circle"
-            title="刷新账号推荐"
+            title={t('刷新账号推荐')}
             aria-label="刷新账号推荐"
             disabled={refreshing || loadingMore}
             onclick={() => {
@@ -1458,7 +1498,7 @@
         class="mood-grid-btn"
         class:active={editing || layout.hidden.length > 0}
         aria-expanded={editing}
-        title="管理主页分类（显示/隐藏/置顶）"
+        title={t('管理主页分类（显示/隐藏/置顶）')}
         aria-label="管理主页分类"
         onclick={() => (editing = !editing)}
       >
@@ -1516,7 +1556,7 @@
                 aria-pressed={layout.pinned.includes(key)}
                 disabled={isHidden}
                 onclick={() => editShelf(section, 'pinned')}
-                title="置顶分类"
+                title={t('置顶分类')}
               >
                 <Pin size={13} />
                 {t(layout.pinned.includes(key) ? '已置顶' : '置顶')}
@@ -1649,7 +1689,7 @@
         <header>
           <h2>{currentMoodLabel} · 精选推荐</h2>
           <div class="controls">
-            <button onclick={() => void selectMood('all')}>返回全部推荐</button>
+            <button onclick={() => void selectMood('all')}>{t('返回全部推荐')}</button>
           </div>
         </header>
         {#if moodLoading}
@@ -1663,7 +1703,7 @@
         {:else if moodError}
           <p role="alert">加载失败：{moodError}</p>
         {:else if !moodList.length}
-          <p class="status-note">暂未获取到该心情分类的推荐内容。</p>
+          <p class="status-note">{t('暂未获取到该心情分类的推荐内容。')}</p>
         {:else}
           <div class="rail">
             {#each moodList as c (c.id)}
@@ -1755,7 +1795,7 @@
                 </button>
                 <button
                   class="sc-remove"
-                  title="移除捷径"
+                  title={t('移除捷径')}
                   aria-label={'移除捷径 ' + item.title}
                   onclick={() => toggleShortcut(item)}
                 >
@@ -1765,11 +1805,11 @@
             {/each}
             <button
               class="shortcut-add-mini"
-              title="添加更多捷径"
+              title={t('添加更多捷径')}
               onclick={() => (pickingShortcut = !pickingShortcut)}
             >
               <Plus size={18} />
-              <span>添加</span>
+              <span>{t('添加')}</span>
             </button>
           </div>
         {/if}
@@ -1778,10 +1818,10 @@
           <div class="shortcut-picker" role="region" aria-label="选择要固定到捷径的项目">
             <div class="picker-head">
               <strong>{t('从歌单、最近播放或推荐中选取固定到捷径：')}</strong>
-              <button class="subtle-link" onclick={() => (pickingShortcut = false)}>关闭</button>
+              <button class="subtle-link" onclick={() => (pickingShortcut = false)}>{t('关闭')}</button>
             </div>
             {#if !shortcutCandidates.length}
-              <p class="status-note">播放歌曲或同步歌单后，即可在此选取固定到首页。</p>
+              <p class="status-note">{t('播放歌曲或同步歌单后，即可在此选取固定到首页。')}</p>
             {:else}
               <div class="picker-grid">
                 {#each shortcutCandidates as cand (cand.id)}
@@ -1865,7 +1905,7 @@
                 {#if onfavorite}
                   <button
                     class="row-icon-btn liked"
-                    title="取消喜欢"
+                    title={t('取消喜欢')}
                     aria-label={'取消喜欢 ' + fav.title}
                     onclick={() => onfavorite(fav)}
                   >
@@ -2062,7 +2102,7 @@
                       <button
                         class="comm-play"
                         disabled={busy}
-                        title="播放此播放清单"
+                        title={t('播放此播放清单')}
                         aria-label={'播放 ' + c.title}
                         onclick={() => void queueCard(c, 'play')}
                       >
@@ -2071,7 +2111,7 @@
                       <button
                         class="comm-queue"
                         disabled={busy}
-                        title="加入待播清单"
+                        title={t('加入待播清单')}
                         aria-label={'将 ' + c.title + ' 加入待播清单'}
                         onclick={() => void queueCard(c, 'append')}
                       >
@@ -2158,7 +2198,7 @@
     {#if scrolled}
       <button
         class="scroll-top-fab"
-        title="回到顶部"
+        title={t('回到顶部')}
         aria-label="回到顶部"
         onclick={scrollToTop}
       >

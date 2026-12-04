@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { fade } from 'svelte/transition';
   import Artwork from '../Artwork.svelte';
+  import SmoothBackdrop from '../SmoothBackdrop.svelte';
   import TrackJump from './TrackJump.svelte';
   import type { DesktopPreferences, DesktopStatus } from './GeneralSettings.svelte';
   import { applyMobileThemeAttributes, applyPalette, currentPalette, fontFamily, readAppearance, storeAppearance, type Appearance } from '../appearance';
@@ -1185,6 +1185,28 @@
   let discordBusy = $state(false);
   type PhoneStatus = {type?: string; message?: string; code?: string; name?: string; request?: number};
   let phoneStatus = $state<PhoneStatus|null>(null);
+  let autoStartPhone = $state(typeof localStorage !== 'undefined' && localStorage.getItem('auto-start-phone-connect') === '1');
+  let phoneAutoStarted = false;
+  async function startPhoneService() {
+    if (!isTauri()) return;
+    try { phoneStatus = await invoke<PhoneStatus>('phone_start'); }
+    catch (reason) { phoneStatus = {message: String(reason)}; }
+  }
+  async function setAutoStartPhone(enabled: boolean) {
+    autoStartPhone = enabled;
+    try { localStorage.setItem('auto-start-phone-connect', enabled ? '1' : '0'); } catch {}
+    if (enabled) {
+      await startPhoneService();
+      showToast('已开启自动手机连接，下次启动也会自动就绪');
+    } else {
+      showToast('已关闭启动时自动开启手机连接');
+    }
+  }
+  $effect(() => {
+    if (phoneAutoStarted || !autoStartPhone || !isTauri()) return;
+    phoneAutoStarted = true;
+    void startPhoneService();
+  });
   async function pairPhone() {
     try { phoneStatus = await invoke<PhoneStatus>('phone_open'); }
     catch (reason) { phoneStatus = {message: String(reason)}; }
@@ -1626,7 +1648,7 @@
     void blockedArtists;
     if (!isTauri()) return;
     try {
-      const shortcuts = JSON.parse(localStorage.getItem('home-shortcuts-v1') ?? '[]');
+      const shortcuts = JSON.parse(localStorage.getItem('next-home-shortcuts') ?? localStorage.getItem('home-shortcuts-v1') ?? '[]');
       const pinnedIds = Array.isArray(shortcuts) ? shortcuts.map((x: { id?: string }) => x?.id).filter(Boolean) : [];
       const offsets: Record<string, number> = {};
       for (let i = 0; i < localStorage.length; i++) {
@@ -2813,20 +2835,12 @@
   style:--desk-font={fontFamily(appearance.bodyFont,appearance.bodyFontName)} style:--desk-heading-font={fontFamily(appearance.headingFont,appearance.headingFontName)}>
   {#if !appearance.performanceMode && artBackground}
     <div class="theme-art" class:drifting={(look === 'motion' || appearance.coverBackground === 'on') && playback.playing} aria-hidden="true">
-      {#key playback.currentSong?.id ?? ''}
-        <div class="bg-crossfade-layer" in:fade={{ duration: 850 }} out:fade={{ duration: 850 }}>
-          <Artwork item={playback.currentSong} eager />
-        </div>
-      {/key}
+      <SmoothBackdrop item={playback.currentSong} />
     </div>
   {/if}
   {#if !appearance.performanceMode && appearance.ambientGlow && shownSong}
     <div class="desk-ambilight" class:breathing={playback.playing} aria-hidden="true">
-      {#key shownSong.id}
-        <div class="bg-crossfade-layer" in:fade={{ duration: 850 }} out:fade={{ duration: 850 }}>
-          <Artwork item={shownSong} eager />
-        </div>
-      {/key}
+      <SmoothBackdrop item={shownSong} />
     </div>
   {/if}
   <aside class="navigation" aria-label="主导航">
@@ -2882,11 +2896,11 @@
           pickSuggestion(suggestions[highlightedSuggestion]);
         else void search();
       }}>
-        <button class="search-icon icon" type="submit" aria-label="搜索" title="搜索"><Search size={20}/></button>
+        <button class="search-icon icon" type="submit" aria-label="搜索" title={t('搜索')}><Search size={20}/></button>
         <input bind:this={searchInput} aria-label={t('搜索歌曲、艺人或歌单')} placeholder={t('搜索歌曲、艺人或歌单')} bind:value={query} maxlength="160"
           onfocus={() => searchFocused = true} onblur={() => searchFocused = false} oninput={() => searchFocused = true} onkeydown={navigateSuggestions} />
         {#if query}
-          <button class="icon clear" type="button" aria-label="清空搜索" title="清空搜索" onclick={() => { query = ''; searchInput?.focus(); }}><X size={17} /></button>
+          <button class="icon clear" type="button" aria-label="清空搜索" title={t('清空搜索')} onclick={() => { query = ''; searchInput?.focus(); }}><X size={17} /></button>
         {:else}<kbd>Ctrl K</kbd>{/if}
         {#if searchFocused && (suggestionItems.length || suggestions.length || matchedSearchHistory.length)}
           <ul class="suggestions rich-suggestions" aria-label="搜索联想">
@@ -2935,7 +2949,7 @@
         {/if}
       </form>
       <div class="top-actions">
-        <button class="account-button profile-pill" onclick={openAccount} title="YouTube Music 账号与同步">
+        <button class="account-button profile-pill" onclick={openAccount} title={t('YouTube Music 账号与同步')}>
           {#if accountProfile.avatar}
             <span class="profile-mini-art"><img src={accountProfile.avatar} alt="" referrerpolicy="no-referrer" /></span>
           {:else}
@@ -2948,7 +2962,7 @@
         <span class="top-divider" aria-hidden="true"></span>
 
         <div class="top-utility-wrap">
-          <button class="icon util-btn" title="复制歌曲分享链接" aria-label="复制歌曲分享链接" onclick={() => void copyShareLink()}>
+          <button class="icon util-btn" title={t('复制歌曲分享链接')} aria-label="复制歌曲分享链接" onclick={() => void copyShareLink()}>
             <Link2 size={17} />
           </button>
 
@@ -2969,7 +2983,7 @@
               class="icon util-btn"
               class:has-dot={!!phoneStatus?.name || !!remoteStatus?.connectedHost}
               aria-pressed={topMenu === 'remote'}
-              title="设备连接与双向远程遥控"
+              title={t('设备连接与双向远程遥控')}
               aria-label="设备连接与远程遥控"
               onclick={() => {
                 topMenu = topMenu === 'remote' ? '' : 'remote';
@@ -3006,6 +3020,10 @@
                       {/each}
                     </div>
                   {/if}
+                  <label style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 2px;font-size:12.5px;cursor:pointer">
+                    <span>{t('启动时自动开启手机连接')}</span>
+                    <input type="checkbox" role="switch" checked={autoStartPhone} onchange={e => void setAutoStartPhone(e.currentTarget.checked)} />
+                  </label>
                   <div class="top-popover-actions">
                     <button class="pill" disabled={discoveringDevices} onclick={() => void discoverRemote()}>{t(discoveringDevices ? '扫描中…' : '扫描设备')}</button>
                     <button class="pill" onclick={() => void pairPhone()}>{t('生成配对码')}</button>
@@ -3086,7 +3104,7 @@
             class="icon util-btn"
             aria-pressed={view === 'now'}
             disabled={!current && !pending}
-            title="正在播放 / 封面沉浸视图"
+            title={t('正在播放 / 封面沉浸视图')}
             aria-label="正在播放视图"
             onclick={toggleNow}
           >
@@ -3207,7 +3225,7 @@
                     <p>
                       <button
                         class="artist-link-inline"
-                        title="打开歌手页面"
+                        title={t('打开歌手页面')}
                         onclick={() => openArtistPage(shownSong.detail, false, /^[\w-]{11}$/.test(shownSong.id) ? shownSong.id : undefined)}
                       >{shownSong.detail}</button>
                     </p>
@@ -3265,14 +3283,14 @@
                   <div class="quality-card" role="region" aria-label="音轨详细参数">
                     <dl class="quality-dl">
                       {#if audioQuality}
-                        <div><dt>编码格式</dt><dd>{audioQuality.codec}</dd></div>
-                        <div><dt>容器封装</dt><dd>{audioQuality.container}</dd></div>
+                        <div><dt>{t('编码格式')}</dt><dd>{audioQuality.codec}</dd></div>
+                        <div><dt>{t('容器封装')}</dt><dd>{audioQuality.container}</dd></div>
                         <div><dt>{audioQuality.averageBitrate ? '平均码率' : '标称码率'}</dt><dd>{audioQuality.bitrate ? `${Math.round(audioQuality.bitrate / 1000)} kbps` : '未知'}</dd></div>
-                        <div><dt>采样率</dt><dd>{audioQuality.sampleRate ? `${audioQuality.sampleRate} Hz` : '未知'}</dd></div>
-                        <div><dt>声道 / 档位</dt><dd>{audioQuality.channels ? `${audioQuality.channels} 声道` : '立体声'} · {audioQuality.quality}</dd></div>
-                        <div><dt>流标识 (itag)</dt><dd>{audioQuality.itag || '—'}</dd></div>
+                        <div><dt>{t('采样率')}</dt><dd>{audioQuality.sampleRate ? `${audioQuality.sampleRate} Hz` : '未知'}</dd></div>
+                        <div><dt>{t('声道 / 档位')}</dt><dd>{audioQuality.channels ? `${audioQuality.channels} 声道` : '立体声'} · {audioQuality.quality}</dd></div>
+                        <div><dt>{t('流标识 (itag)')}</dt><dd>{audioQuality.itag || '—'}</dd></div>
                       {/if}
-                      <div><dt>传输引擎</dt><dd>{audioTransport || '默认引擎'}</dd></div>
+                      <div><dt>{t('传输引擎')}</dt><dd>{audioTransport || '默认引擎'}</dd></div>
                     </dl>
                   </div>
                 {/if}
@@ -3348,8 +3366,8 @@
                 {#each localList as song, idx (`local-${searchScope}-${song.id}-${idx}`)}
                   <li class="search-track">
                     <button use:contextTrigger={() => coords => showTrackContextMenu(coords, song)} disabled={busy} onclick={() => playOnline(song)}><span class="thumb"><Artwork item={song}/></span><span class="track-name"><strong>{song.title}</strong><small>{song.detail}</small></span><Play size={16} /></button>
-                    <button class="icon" title="接下来播放" disabled={busy} onclick={() => queueSongs([song],'next')}><ListMusic size={17}/></button>
-                    <button class="icon" title="收藏" aria-pressed={favoriteIds.has(song.id)} onclick={() => toggleFavorite(song)}><Heart size={17} fill={favoriteIds.has(song.id) ? 'currentColor' : 'none'}/></button>
+                    <button class="icon" title={t('接下来播放')} disabled={busy} onclick={() => queueSongs([song],'next')}><ListMusic size={17}/></button>
+                    <button class="icon" title={t('收藏')} aria-pressed={favoriteIds.has(song.id)} onclick={() => toggleFavorite(song)}><Heart size={17} fill={favoriteIds.has(song.id) ? 'currentColor' : 'none'}/></button>
                   </li>
                 {/each}
               </ol>
@@ -3483,7 +3501,7 @@
                           {#each allowedResults.slice(0, 4) as song (song.id)}
                             <li class="search-track">
                               <button use:prefetchSong={song.id} use:contextTrigger={() => coords => showTrackContextMenu(coords, song)} disabled={busy} onclick={() => playOnline(song)}><span class="thumb"><Artwork item={song}/></span><span class="track-name"><strong>{song.title}</strong><small>{song.detail}</small></span><Play size={15} /></button>
-                              <button class="icon" title="收藏" aria-pressed={favoriteIds.has(song.id)} onclick={() => toggleFavorite(song)}><Heart size={16} fill={favoriteIds.has(song.id) ? 'currentColor' : 'none'}/></button>
+                              <button class="icon" title={t('收藏')} aria-pressed={favoriteIds.has(song.id)} onclick={() => toggleFavorite(song)}><Heart size={16} fill={favoriteIds.has(song.id) ? 'currentColor' : 'none'}/></button>
                             </li>
                           {/each}
                         </ol>
@@ -3576,8 +3594,8 @@
               <ol class="tracks">{#each listRows as song, idx (`${searchTab}-${song.id}-${idx}`)}
                 <li class="search-track">
                   <button use:prefetchSong={song.id} use:contextTrigger={() => coords => showTrackContextMenu(coords, song)} disabled={busy} onclick={() => playOnline(song)}><span class="thumb"><Artwork item={song}/></span><span class="track-name"><strong>{song.title}</strong>{#if song.detail}<small class="artist-link" role="button" tabindex="0" onclick={e => { e.stopPropagation(); openArtistPage(song.detail, false, /^[\w-]{11}$/.test(song.id) ? song.id : undefined); }} onkeydown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); openArtistPage(song.detail, false, /^[\w-]{11}$/.test(song.id) ? song.id : undefined); } }}>{song.detail}</small>{:else}<small></small>{/if}</span><Play size={16} /></button>
-                  <button class="icon" title="接下来播放" aria-label={'接下来播放 ' + song.title} disabled={busy} onclick={() => queueSongs([song],'next')}><ListMusic size={17}/></button>
-                  <button class="icon" title="收藏" aria-label={'收藏 ' + song.title} aria-pressed={favoriteIds.has(song.id)} onclick={() => toggleFavorite(song)}><Heart size={17} fill={favoriteIds.has(song.id) ? 'currentColor' : 'none'}/></button>
+                  <button class="icon" title={t('接下来播放')} aria-label={'接下来播放 ' + song.title} disabled={busy} onclick={() => queueSongs([song],'next')}><ListMusic size={17}/></button>
+                  <button class="icon" title={t('收藏')} aria-label={'收藏 ' + song.title} aria-pressed={favoriteIds.has(song.id)} onclick={() => toggleFavorite(song)}><Heart size={17} fill={favoriteIds.has(song.id) ? 'currentColor' : 'none'}/></button>
                 </li>
               {/each}</ol>
               {#if searchContinuations[searchTab]}
@@ -3635,7 +3653,7 @@
               {#if (view==='now' && (appearance.tabbedPlayer || theater)) || panel==='lyrics'}<button aria-pressed={panel === 'lyrics'} onclick={() => panel = 'lyrics'}><Music2 size={16} /> {t('歌词')}</button>{/if}
               {#if (view==='now' && (appearance.tabbedPlayer || theater)) || panel==='comments'}<button aria-pressed={panel === 'comments'} onclick={() => panel = 'comments'}><MessageSquareText size={16} /> {t('留言')}</button>{/if}
             </div>
-            {#if panel === 'queue' && playback.queue.length}
+            {#if panel === 'queue' && playback.queue.length && !(ltState.role === 'guest' && ltState.connectionState === 'connected' && ltState.queue.length)}
               <button class="pill" aria-pressed={queueEditing} onclick={() => queueEditing = !queueEditing}>{queueEditing ? t('完成') : t('整理')}</button>
             {/if}
             {#if panel === 'comments' && currentSongId}
@@ -3644,7 +3662,7 @@
                 <button class="pill" class:active-sort={commentSort==='newest'} onclick={() => commentSort='newest'}>{t('最新')}</button>
               </div>
             {/if}
-            {#if view !== 'now' || (!appearance.tabbedPlayer && !theater)}<button class="icon" aria-label="关闭侧栏" title="关闭侧栏" onclick={() => {sideQueue=false;sideLyrics=false;sideComments=false;}}><X size={18}/></button>{/if}
+            {#if view !== 'now' || (!appearance.tabbedPlayer && !theater)}<button class="icon" aria-label="关闭侧栏" title={t('关闭侧栏')} onclick={() => {sideQueue=false;sideLyrics=false;sideComments=false;}}><X size={18}/></button>{/if}
           </div>
           {#if lyricsVisible}
             {#if lyricVersion}
@@ -3722,7 +3740,7 @@
               {#if lyricVersion.synced}
                 <div class="lyric-offset" role="group" aria-label="歌词时间偏移">
                   <button aria-label="歌词提前 0.5 秒" onclick={() => setLyricPreferences(lyricSelection, lyricOffset - .5)}>−0.5 s</button>
-                  <button title="重置歌词偏移" onclick={() => setLyricPreferences(lyricSelection, 0)}>{lyricOffset > 0 ? '+' : ''}{lyricOffset.toFixed(1)} s</button>
+                  <button title={t('重置歌词偏移')} onclick={() => setLyricPreferences(lyricSelection, 0)}>{lyricOffset > 0 ? '+' : ''}{lyricOffset.toFixed(1)} s</button>
                   <button aria-label="歌词延后 0.5 秒" onclick={() => setLyricPreferences(lyricSelection, lyricOffset + .5)}>+0.5 s</button>
                 </div>
               {/if}
@@ -3929,48 +3947,69 @@
               {/if}
             </div>
           {:else}
-            <div class="queue-subhead">
-              <span>{playback.queue.length ? `${t('待播清单')} · ${playback.queue.length}` : t('待播清单')}</span>
-              <label class="queue-autoplay">
-                <span>{t('自动播放')}</span>
-                <input type="checkbox" role="switch" checked={autoplay} onchange={e => setAutoplay(e.currentTarget.checked)} />
-              </label>
-            </div>
-            <ol class="queue">
-              {#if appearance.jumpToPlaying}<li class="jump-slot"><TrackJump label={t('返回当前歌曲')}/></li>{/if}
-              {#if queueEditing && playback.queue.length > (playback.index ?? -1) + 1}
-                <li class="queue-tools"><button class="pill" disabled={busy} onclick={() => control({type:'clear_upcoming'})}>{t('清除待播')}</button></li>
-              {/if}
-              {#each playback.queue as name, index}
-                {@const qId = playback.queueIds?.[index]}
-                {@const qSong = playback.queueSongs?.[index] ?? (qId ? { id: qId, title: name, detail: '', cover: '' } : undefined)}
-                <li class="queue-track" data-playing-row={playback.index===index}><button class:current={playback.index === index} aria-current={playback.index === index ? 'true' : undefined}
-                  use:contextTrigger={() => qSong ? (coords => showTrackContextMenu(coords, qSong, { queueIndex: index, total: playback.queue.length, isCurrent: playback.index === index })) : null}
-                  onclick={() => control({type: 'play', value: index})} disabled={busy}><span>{index + 1}</span><span class="radio-cover"><Artwork item={qSong}/></span><span class="queue-text"><strong>{name}</strong>{#if qSong?.detail}<small>{qSong.detail}</small>{/if}</span>{#if playback.index === index}<AudioLines size={17}/>{/if}</button>
-                  {#if queueEditing}
-                    <div class="queue-row-actions">
-                      <button class="icon" aria-label={'上移 ' + name} disabled={busy||index===0} onclick={() => control({type:'move_queue',value:[index,index-1]})}><ArrowUp size={15}/></button>
-                      <button class="icon" aria-label={'下移 ' + name} disabled={busy||index===playback.queue.length-1} onclick={() => control({type:'move_queue',value:[index,index+1]})}><ArrowDown size={15}/></button>
-                      <button class="icon" aria-label={'移除 ' + name} disabled={busy||playback.index===index} onclick={() => control({type:'remove_queue',value:index})}><X size={15}/></button>
-                    </div>
-                  {/if}
-                </li>
-              {:else}<li class="empty-state"><ListMusic size={30}/>队列为空</li>{/each}
+            {#if ltState.role === 'guest' && ltState.connectionState === 'connected' && ltState.queue.length}
+              <div class="queue-subhead">
+                <span>{t('房主待播清单')} · {ltState.queue.length}</span>
+                <button class="pill" onclick={() => void ltRequestSync()}>{t('同步')}</button>
+              </div>
+              <ol class="queue">
+                {#each ltState.queue as ltTrack, index (`${index}:${ltTrack.id}`)}
+                  {@const isCur = ltState.currentTrack?.id === ltTrack.id || currentSongId === ltTrack.id}
+                  {@const qSong = { id: ltTrack.id, title: ltTrack.title || ltTrack.id, detail: ltTrack.artist || '', cover: ltTrack.thumbnail || `https://i.ytimg.com/vi/${ltTrack.id}/hqdefault.jpg` }}
+                  <li class="queue-track" data-playing-row={isCur}>
+                    <button class:current={isCur} aria-current={isCur ? 'true' : undefined} disabled>
+                      <span>{index + 1}</span>
+                      <span class="radio-cover"><Artwork item={qSong}/></span>
+                      <span class="queue-text"><strong>{qSong.title}</strong>{#if qSong.detail}<small>{qSong.detail}</small>{/if}</span>
+                      {#if isCur}<AudioLines size={17}/>{/if}
+                    </button>
+                  </li>
+                {/each}
+              </ol>
+            {:else}
+              <div class="queue-subhead">
+                <span>{playback.queue.length ? `${t('待播清单')} · ${playback.queue.length}` : t('待播清单')}</span>
+                <label class="queue-autoplay">
+                  <span>{t('自动播放')}</span>
+                  <input type="checkbox" role="switch" checked={autoplay} onchange={e => setAutoplay(e.currentTarget.checked)} />
+                </label>
+              </div>
+              <ol class="queue">
+                {#if appearance.jumpToPlaying}<li class="jump-slot"><TrackJump label={t('返回当前歌曲')}/></li>{/if}
+                {#if queueEditing && playback.queue.length > (playback.index ?? -1) + 1}
+                  <li class="queue-tools"><button class="pill" disabled={busy} onclick={() => control({type:'clear_upcoming'})}>{t('清除待播')}</button></li>
+                {/if}
+                {#each playback.queue as name, index}
+                  {@const qId = playback.queueIds?.[index]}
+                  {@const qSong = playback.queueSongs?.[index] ?? (qId ? { id: qId, title: name, detail: '', cover: '' } : undefined)}
+                  <li class="queue-track" data-playing-row={playback.index===index}><button class:current={playback.index === index} aria-current={playback.index === index ? 'true' : undefined}
+                    use:contextTrigger={() => qSong ? (coords => showTrackContextMenu(coords, qSong, { queueIndex: index, total: playback.queue.length, isCurrent: playback.index === index })) : null}
+                    onclick={() => control({type: 'play', value: index})} disabled={busy}><span>{index + 1}</span><span class="radio-cover"><Artwork item={qSong}/></span><span class="queue-text"><strong>{name}</strong>{#if qSong?.detail}<small>{qSong.detail}</small>{/if}</span>{#if playback.index === index}<AudioLines size={17}/>{/if}</button>
+                    {#if queueEditing}
+                      <div class="queue-row-actions">
+                        <button class="icon" aria-label={'上移 ' + name} disabled={busy||index===0} onclick={() => control({type:'move_queue',value:[index,index-1]})}><ArrowUp size={15}/></button>
+                        <button class="icon" aria-label={'下移 ' + name} disabled={busy||index===playback.queue.length-1} onclick={() => control({type:'move_queue',value:[index,index+1]})}><ArrowDown size={15}/></button>
+                        <button class="icon" aria-label={'移除 ' + name} disabled={busy||playback.index===index} onclick={() => control({type:'remove_queue',value:index})}><X size={15}/></button>
+                      </div>
+                    {/if}
+                  </li>
+                {:else}<li class="empty-state"><ListMusic size={30}/>{t('队列为空')}</li>{/each}
               {#if (autoplay || manuallyOpenedRadio) && playback.currentSong}
                 <li class="radio-heading"><strong>{t('相似歌曲')}</strong>
                   {#if radioError}<button class="pill" onclick={openRadio}>{t('重试')}</button>{/if}
                 </li>
-                {#if radioLoading}<li class="radio-hint" role="status">正在获取相似歌曲…</li>
+                {#if radioLoading}<li class="radio-hint" role="status">{t('正在获取相似歌曲…')}</li>
                 {:else if radioError}<li class="radio-hint">{radioError}</li>
                 {:else}
                   {#each allowedRadioTracks as song (song.id)}
                     <li><button disabled={busy} use:contextTrigger={() => coords => showTrackContextMenu(coords, song)} onclick={() => playOnline(song)}>
                       <span class="radio-cover"><Artwork item={song}/></span><strong>{song.title}</strong><Play size={15}/>
                     </button></li>
-                  {:else}<li class="radio-hint">暂时没有相似歌曲。</li>{/each}
+                  {:else}<li class="radio-hint">{t('暂时没有相似歌曲。')}</li>{/each}
                 {/if}
               {/if}
             </ol>
+            {/if}
           {/if}
         </section>
       {/if}
@@ -3992,9 +4031,9 @@
         <button class="pill" onclick={() => void commandRemote(rSnap?.playing ? 'pause' : 'resume')}>
           {rSnap?.playing ? '暂停远程' : '继续远程'}
         </button>
-        <button class="pill" onclick={() => void transferToRemote()}>电脑歌转到此设备</button>
-        <button class="pill" onclick={() => void transferToPc()}>在本电脑续播</button>
-        <button class="pill" onclick={() => void disconnectRemote()}>断开</button>
+        <button class="pill" onclick={() => void transferToRemote()}>{t('电脑歌转到此设备')}</button>
+        <button class="pill" onclick={() => void transferToPc()}>{t('在本电脑续播')}</button>
+        <button class="pill" onclick={() => void disconnectRemote()}>{t('断开')}</button>
       </div>
     </div>
   {/if}
@@ -4017,13 +4056,13 @@
       <span class="metadata">
         <strong>{transportSong?.title ?? (current || '未在播放')}</strong>
         {#if pending}
-          <small>正在准备音频…</small>
+          <small>{t('正在准备音频…')}</small>
         {:else if transportSong?.detail}
           <small
             class="artist-link"
             role="button"
             tabindex="0"
-            title="打开歌手页面"
+            title={t('打开歌手页面')}
             onclick={e => {
               e.stopPropagation();
               openArtistPage(transportSong.detail, false, /^[\w-]{11}$/.test(transportSong.id) ? transportSong.id : undefined);
@@ -4043,12 +4082,12 @@
     </button>
     <div class="player-center">
       <div class="buttons">
-        <button class="icon optional" aria-label="随机播放" title="随机播放" aria-pressed={playback.shuffle} onclick={() => control({type: 'shuffle'})} disabled={busy || !current}><Shuffle size={18}/></button>
-        <button class="icon" aria-label="上一首" title="上一首" onclick={() => control({type: 'previous'})} disabled={busy || !current}><SkipBack size={19} /></button>
+        <button class="icon optional" aria-label="随机播放" title={t('随机播放')} aria-pressed={playback.shuffle} onclick={() => control({type: 'shuffle'})} disabled={busy || !current}><Shuffle size={18}/></button>
+        <button class="icon" aria-label="上一首" title={t('上一首')} onclick={() => control({type: 'previous'})} disabled={busy || !current}><SkipBack size={19} /></button>
         <button class="play" aria-label={playback.playing ? '暂停' : '播放'} onclick={() => control({type: 'toggle'})} disabled={busy || !playback.queue.length}>
           {#if playback.playing}<Pause size={21} fill="currentColor" />{:else}<Play size={21} fill="currentColor" />{/if}
         </button>
-        <button class="icon" aria-label="下一首" title="下一首" onclick={() => control({type: 'next'})} disabled={busy || (!playback.hasNext && !nextRadio)}><SkipForward size={19} /></button>
+        <button class="icon" aria-label="下一首" title={t('下一首')} onclick={() => control({type: 'next'})} disabled={busy || (!playback.hasNext && !nextRadio)}><SkipForward size={19} /></button>
         <button class="icon optional" aria-label={repeatLabel} title={repeatLabel} aria-pressed={playback.repeatAll || playback.repeatOne} onclick={() => control({type: 'cycle_repeat'})} disabled={busy || !current}>{#if playback.repeatOne}<Repeat1 size={18}/>{:else}<Repeat size={18}/>{/if}</button>
       </div>
       <span class="elapsed">{time(dragging ?? playback.position)} <span>/</span> {time(duration)}</span>
@@ -4061,7 +4100,7 @@
       <button
         class="icon"
         aria-label="播放速度、音高调整与混响"
-        title="播放速度、音高调整与混响"
+        title={t('播放速度、音高调整与混响')}
         aria-pressed={effectsModalOpen || playback.audioEffects?.speed !== 1 || playback.audioEffects?.pitch !== 0 || playback.audioEffects?.reverb !== 'off'}
         onclick={() => {
           effectsModalOpen = true;
@@ -4071,10 +4110,10 @@
         <SlidersHorizontal size={18}/>
       </button>
       <button class="icon" aria-label={t('歌词')} title={t('歌词')} aria-pressed={lyricsVisible} disabled={!current && !pending} onclick={toggleLyrics}><MicVocal size={18}/></button>
-      <button class="icon" aria-label="留言" title="曲目留言" aria-pressed={commentsVisible} disabled={!currentSongId} onclick={toggleComments}><MessageSquareText size={18}/></button>
+      <button class="icon" aria-label="留言" title={t('曲目留言')} aria-pressed={commentsVisible} disabled={!currentSongId} onclick={toggleComments}><MessageSquareText size={18}/></button>
       <button class="icon" aria-label={t('队列')} title={t('队列')} aria-pressed={panelOpen && panel==='queue'} onclick={toggleQueue}><ListMusic size={19}/></button>
       {#if miniMode}
-        <button class="icon" aria-label="退出迷你模式" title="还原窗口大小" onclick={() => void toggleMiniMode()}><PictureInPicture2 size={18}/></button>
+        <button class="icon" aria-label="退出迷你模式" title={t('还原窗口大小')} onclick={() => void toggleMiniMode()}><PictureInPicture2 size={18}/></button>
       {:else}
         <button class="icon" aria-label={view==='now' ? '收起正在播放' : '展开正在播放'} title={view==='now' ? '收起正在播放' : '展开正在播放'} disabled={!current && !pending} onclick={toggleNow}>
           {#if view==='now'}<ChevronDown size={19}/>{:else}<ChevronUp size={19}/>{/if}
@@ -4229,11 +4268,22 @@
     }}
     onshortcut={item => {
       try {
-        const key = 'home-shortcuts-v1';
+        const key = 'next-home-shortcuts';
         const cur = JSON.parse(localStorage.getItem(key) ?? '[]');
         const list = Array.isArray(cur) ? cur : [];
-        if (!list.some((x: { id?: string }) => x?.id === item.id)) {
-          localStorage.setItem(key, JSON.stringify([item, ...list].slice(0, 12)));
+        const entry = {
+          id: item.id,
+          kind: (item as { kind?: string }).kind || (item.id.startsWith('VL') ? 'playlist' : item.id.startsWith('MPRE') ? 'album' : 'song'),
+          title: item.title,
+          detail: item.detail || '',
+          cover: item.cover || '',
+        };
+        if (!list.some((x: { id?: string }) => x?.id === entry.id)) {
+          localStorage.setItem(key, JSON.stringify([entry, ...list].slice(0, 12)));
+          window.dispatchEvent(new CustomEvent('ytm-shortcuts-updated'));
+          showToast('已固定到首页捷径');
+        } else {
+          showToast('已在首页捷径中');
         }
       } catch {}
     }}
@@ -4350,6 +4400,8 @@
           discovered={discoveredDevices}
           discovering={discoveringDevices}
           listenTogetherRole={ltState.role}
+          {autoStartPhone}
+          {setAutoStartPhone}
           {pairPhone}
           {decidePhone}
           {discoverRemote}

@@ -100,8 +100,8 @@
       </select>
     </div>
     <div class="actions">
-      <button disabled={busy || scanning || !matching.length} onclick={() => enqueue(0)}>播放全部</button>
-      <button disabled={busy || scanning || !matching.length} onclick={() => enqueue(Math.floor(Math.random() * Math.min(matching.length, 2000)), true)}>随机播放</button>
+      <button disabled={busy || scanning || !matching.length} onclick={() => enqueue(0)}>{t('播放全部')}</button>
+      <button disabled={busy || scanning || !matching.length} onclick={() => enqueue(Math.floor(Math.random() * Math.min(matching.length, 2000)), true)}>{t('随机播放')}</button>
       <small>{matching.length} 首{matching.length > 2000 ? ' · 单次队列最多 2,000 首' : ''}</small>
     </div>
     <ul>
@@ -112,7 +112,7 @@
         </button></li>
       {/each}
     </ul>
-    {#if matching.length > visible}<button onclick={() => visible += 100}>显示更多</button>{/if}
+    {#if matching.length > visible}<button onclick={() => visible += 100}>{t('显示更多')}</button>{/if}
   {/if}
 </section>
 
