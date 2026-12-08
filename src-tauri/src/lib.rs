@@ -308,6 +308,8 @@ pub fn run() {
                 catalog::queue_collection,
                 catalog::prepare_radio_song,
                 catalog::prefetch_online_song,
+                discovery::account_history,
+                discovery::collection_page,
                 playback_state,
                 add_audio,
                 control_playback

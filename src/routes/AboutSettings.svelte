@@ -44,7 +44,7 @@
   } | null>(null);
   let updateError = $state('');
   let updateInstallMsg = $state('');
-  const ver = $derived(version || '1.1.2');
+  const ver = $derived(version || '1.1.3');
 
   function toggleIncludePreview(next: boolean) {
     includePreview = next;
@@ -82,9 +82,25 @@
 
   const releases = [
     {
+      ver: '1.1.3',
+      date: '08 Dec 2026',
+      current: true,
+      sections: [
+        {
+          title: '1.1.3 体验全面升级：跨端无感续播、大歌单秒开、Ctrl+K 搜歌与单手手势',
+          items: [
+            'PC ↔ Android 双向跨端播放状态与完整队列同步（含局域网暂停态识别、空播放栏自动预载入，以及 PC 端 YouTube 云端历史记录与外网续播兜底）。',
+            '大歌单首屏 100 首秒开 + 后台流式自动续载，双端新增歌单内实时搜索过滤框。',
+            'PC 端新增全局 Ctrl+K 快捷搜歌浮层、歌词手动滚屏 4 秒防抢手与悬停时间戳跳唱、睡眠定时（含「播完当前歌曲」与 3 秒音量平滑淡出），并修复英文界面播放页标题挤压断行与后台悬浮歌词不同步。',
+            'Android 端新增底部迷你播放栏左右横滑切歌、全应用曲目右滑「下一首插播」与队列左滑移除手势。',
+          ],
+        },
+      ],
+    },
+    {
       ver: '1.1.2',
       date: '04 Dec 2026',
-      current: true,
+      current: false,
       sections: [
         {
           title: '1.1.2 体验打磨：液态玻璃、零黑屏渐变切歌、完整歌单分页与跨端队列同步',

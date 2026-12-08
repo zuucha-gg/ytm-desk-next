@@ -860,6 +860,81 @@ pub(crate) fn toggle_edit(app: &AppHandle) {
 }
 
 pub(crate) fn spawn_hotkeys(app: AppHandle) {
+    // Native background sync loop for floating lyrics overlay: immune to WebView2 hidden-window timer throttling
+    {
+        let bg_app = app.clone();
+        std::thread::spawn(move || {
+            let mut last_song_key = String::new();
+            let mut last_playing = false;
+            let mut last_pushed_pos = -10.0f64;
+            let mut last_push_at = std::time::Instant::now();
+            loop {
+                let overlay_open = bg_app.get_webview_window("overlay").is_some();
+                if !overlay_open {
+                    std::thread::sleep(std::time::Duration::from_millis(1000));
+                    continue;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let Some(playback) = bg_app.try_state::<crate::playback::Playback>() else {
+                    continue;
+                };
+                let Ok(snap) = playback.request_blocking(crate::playback::Command::Snapshot) else {
+                    continue;
+                };
+                let song_key = snap
+                    .current_song
+                    .as_ref()
+                    .map(|s| s.id.clone())
+                    .or_else(|| snap.index.and_then(|i| snap.queue.get(i).cloned()))
+                    .unwrap_or_default();
+                let song_changed = !song_key.is_empty() && song_key != last_song_key;
+                if song_changed {
+                    last_song_key = song_key;
+                    let _ = bg_app.emit("overlay-bg-refresh", ());
+                }
+                let playing_changed = snap.playing != last_playing;
+                let expected_pos = if last_playing {
+                    last_pushed_pos + last_push_at.elapsed().as_secs_f64() * f64::from(snap.speed.max(0.25))
+                } else {
+                    last_pushed_pos
+                };
+                let pos_drifted = (snap.position - expected_pos).abs() > 0.45;
+                let periodic_due = snap.playing && last_push_at.elapsed() >= std::time::Duration::from_millis(1500);
+                if playing_changed || pos_drifted || periodic_due {
+                    last_playing = snap.playing;
+                    last_pushed_pos = snap.position;
+                    last_push_at = std::time::Instant::now();
+                    let state = bg_app.state::<OverlayState>();
+                    let updated = if let Ok(mut slot) = state.last_payload.lock() {
+                        if let Some(val) = slot.as_mut() {
+                            if let Some(obj) = val.as_object_mut() {
+                                let offset = obj.get("offset").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                obj.insert("playing".into(), Value::Bool(snap.playing));
+                                obj.insert("rate".into(), serde_json::json!(snap.speed));
+                                obj.insert("position".into(), serde_json::json!((snap.position - offset).max(0.0)));
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if updated {
+                        let push_app = bg_app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = push_to_overlay_async(&push_app, false, false).await;
+                        });
+                    }
+                    if playing_changed || pos_drifted {
+                        let _ = bg_app.emit("overlay-bg-refresh", ());
+                    }
+                }
+            }
+        });
+    }
     std::thread::spawn(move || {
         use windows_sys::Win32::UI::{
             Input::KeyboardAndMouse::{

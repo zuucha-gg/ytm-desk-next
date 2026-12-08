@@ -51,6 +51,21 @@
   let localId = $state('');
   let name = $state('');
   let confirmDelete = $state(false);
+  let cloudHistoryMode = $state(false);
+  let cloudHistory = $state<Item[]>([]);
+  let cloudHistoryLoading = $state(false);
+  let cloudHistoryError = $state('');
+  async function loadCloudHistory() {
+    cloudHistoryLoading = true;
+    cloudHistoryError = '';
+    try {
+      cloudHistory = await invoke<Item[]>('account_history');
+    } catch (e) {
+      cloudHistoryError = String(e);
+    } finally {
+      cloudHistoryLoading = false;
+    }
+  }
   const local = $derived(tab === 'playlists' ? localLists.find(list => list.id === localId) : undefined);
 
   onMount(()=>{
@@ -121,31 +136,74 @@
     } catch(e){message=String(e)}
     finally{pending=false}
   }
+  let trackFilter = $state('');
+  let loadingMoreTracks = $state(false);
+  let chooseToken = 0;
+  const filteredSelectionTracks = $derived.by(() => {
+    const q = trackFilter.trim().toLowerCase();
+    if (!q) return tracks;
+    return tracks.filter(t => t.title.toLowerCase().includes(q) || (t.detail || '').toLowerCase().includes(q));
+  });
+  const filteredLocalTracks = $derived.by(() => {
+    if (!local) return [];
+    const q = trackFilter.trim().toLowerCase();
+    if (!q) return local.tracks;
+    return local.tracks.filter(t => t.title.toLowerCase().includes(q) || (t.detail || '').toLowerCase().includes(q));
+  });
   async function choose(item:Item,readPrivate=false){
     if(!item.kind||item.kind==='song'){onplay(item);return}
     const id=item.id.replace(/^VL/,'');
-    selection=item;selectionArt=null;message='';tracks=cachedRows(id);
+    const tok = ++chooseToken;
+    selection=item;selectionArt=null;message='';trackFilter='';loadingMoreTracks=false;tracks=cachedRows(id);
     if(tracks.length&&!readPrivate)return;
     pending=true;
+    const reqId = item.kind==='album' ? item.id : 'VL'+id;
     try {
       if (readPrivate) {
         tracks=await invoke<Item[]>('mobile_library',{playlist:id});
-      } else if (!/^LM$/i.test(id)) {
+      } else {
         try {
-          const result=await invoke<Cover & { tracks: Item[] }>('collection_details',{id:item.kind==='album'?item.id:'VL'+id});
-          selectionArt=result;
-          tracks=result.tracks;
+          type PageRes = Cover & { headerArtist?: string; tracks: Item[]; continuation?: string | null };
+          const page1 = await invoke<PageRes>('collection_page', { id: reqId });
+          if (tok !== chooseToken) return;
+          selectionArt = page1;
+          tracks = page1.tracks;
+          pending = false;
+          if (page1.continuation && tracks.length) {
+            loadingMoreTracks = true;
+            let nextTok: string | null | undefined = page1.continuation;
+            let pages = 0;
+            const seen = new Set<string>();
+            while (nextTok && pages < 24 && !seen.has(nextTok) && tok === chooseToken) {
+              seen.add(nextTok);
+              try {
+                const more = await invoke<PageRes>('collection_page', {
+                  id: reqId,
+                  continuation: nextTok,
+                  headerArtist: page1.headerArtist || '',
+                });
+                if (tok !== chooseToken) return;
+                if (!more.tracks.length) break;
+                tracks = [...tracks, ...more.tracks];
+                nextTok = more.continuation;
+                pages++;
+              } catch { break; }
+            }
+            if (tok === chooseToken) loadingMoreTracks = false;
+          }
         } catch {
           tracks=[];
         }
       }
+      if(tok !== chooseToken) return;
       if(!tracks.length){
-        tracks=await invoke<Item[]>('account_collection',{id:item.kind==='album'?item.id:'VL'+id});
+        tracks=await invoke<Item[]>('account_collection',{id:reqId});
       }
+      if(tok !== chooseToken) return;
       if(tracks.length){try{localStorage.setItem('browser-library-v3:'+id,JSON.stringify(tracks))}catch{}}
       if(!tracks.length)message='没有读取到曲目。';
-    }catch(e){message=String(e)}
-    finally{pending=false}
+    }catch(e){if(tok === chooseToken) message=String(e)}
+    finally{if(tok === chooseToken) { pending=false; loadingMoreTracks=false; }}
   }
 </script>
 
@@ -180,32 +238,46 @@
         <button type="button" onclick={() => confirmDelete = false}>{t('取消')}</button>
       {/if}
     </form>
-    {#if local.tracks.length}{@render collectionActions(local.tracks)}{/if}
+    {#if local.tracks.length}
+      {@render collectionActions(filteredLocalTracks)}
+      <div class="playlist-filter-bar">
+        <input type="search" placeholder={t('在歌单内搜索歌曲或歌手…')} bind:value={trackFilter} />
+        {#if trackFilter.trim()}<small>{filteredLocalTracks.length} / {local.tracks.length}</small>{/if}
+      </div>
+    {/if}
     <ol>
-      {#each local.tracks as item, index (item.id)}
+      {#each filteredLocalTracks as item, index (item.id)}
         <li class="editable-track" data-playing-row={item.id===currentSong?.id}>
           <button
             class="track-title"
             disabled={busy}
             use:contextTrigger={() => coords => showTrackContextMenu(coords, item)}
-            onclick={() => onqueue(local?.tracks ?? [],'play',index)}
+            onclick={() => onqueue(filteredLocalTracks,'play',index)}
           ><span class="list-cover"><Artwork {item}/></span><span><strong>{item.title}</strong><small>{item.detail}</small></span></button>
-          <button disabled={index === 0} aria-label={'上移 ' + item.title} onclick={() => moveTrack(index,-1)}>↑</button>
-          <button disabled={index === local.tracks.length - 1} aria-label={'下移 ' + item.title} onclick={() => moveTrack(index,1)}>↓</button>
+          {#if !trackFilter.trim()}
+            <button disabled={index === 0} aria-label={'上移 ' + item.title} onclick={() => moveTrack(index,-1)}>↑</button>
+            <button disabled={index === local.tracks.length - 1} aria-label={'下移 ' + item.title} onclick={() => moveTrack(index,1)}>↓</button>
+          {/if}
           <button aria-label={'移除 ' + item.title} onclick={() => saveTracks(local?.tracks.filter(track => track.id !== item.id) ?? [])}>×</button>
         </li>
-      {:else}<li>{t('这是空歌单。')}</li>{/each}
+      {:else}<li>{t(trackFilter.trim() ? '没有找到匹配的曲目' : '这是空歌单。')}</li>{/each}
     </ol>
   {:else if selection}
-    <button disabled={pending} onclick={()=>{selection=null;message=''}}>{t('‹ 返回')}</button>
+    <button disabled={pending} onclick={()=>{selection=null;message='';trackFilter='';chooseToken++;}}>{t('‹ 返回')}</button>
     {#if selection.kind==='playlist'}<button disabled={pending} onclick={()=>selection&&choose(selection,true)}>{t('用登录会话读取曲目')}</button>{/if}
     <div class="selection-header">
       <span class="playlist-glow" aria-hidden="true"><Artwork item={selectionArt??selection}/></span>
       <span class="selection-cover"><Artwork item={selectionArt?.cover ? selectionArt : selection} fallback={selectionArt?.cover ? selection : tracks.find(item=>item.cover)} eager /></span>
       <h2>{selection.title}</h2>
     </div>
-    {#if tracks.length}{@render collectionActions(tracks)}{/if}
-    {@render list(tracks,true)}
+    {#if tracks.length}
+      {@render collectionActions(filteredSelectionTracks)}
+      <div class="playlist-filter-bar">
+        <input type="search" placeholder={t('在歌单内搜索歌曲或歌手…')} bind:value={trackFilter} />
+        <small>{trackFilter.trim() ? `${filteredSelectionTracks.length} / ${tracks.length}` : `${tracks.length}`}{loadingMoreTracks ? ` · ${t('正在加载更多…')}` : ''}</small>
+      </div>
+    {/if}
+    {@render list(filteredSelectionTracks,true)}
   {:else}
     {#if tab === 'playlists'}
       <div class="lib-sec-head">
@@ -248,7 +320,28 @@
         {/each}
       </div>
     {/if}
-    {#if rows.length}
+    {#if tab === 'history'}
+      <div class="lib-sec-head" style="margin-bottom:10px">
+        <div style="display:flex;gap:8px;align-items:center">
+          <button class="lib-pill-btn" aria-pressed={!cloudHistoryMode} onclick={() => { cloudHistoryMode = false; }}>{t('本机记录')}</button>
+          <button class="lib-pill-btn" aria-pressed={cloudHistoryMode} onclick={() => { cloudHistoryMode = true; if (!cloudHistory.length) void loadCloudHistory(); }}>{t('账号记录 (云端)')}</button>
+        </div>
+        {#if cloudHistoryMode}
+          <button class="lib-pill-btn" disabled={cloudHistoryLoading} onclick={() => void loadCloudHistory()}>{t(cloudHistoryLoading ? '正在读取…' : '刷新')}</button>
+        {/if}
+      </div>
+    {/if}
+    {#if tab === 'history' && cloudHistoryMode}
+      {#if cloudHistoryLoading}
+        <p role="status">{t('正在读取…')}</p>
+      {:else if cloudHistoryError}
+        <p role="status">{cloudHistoryError}</p>
+      {:else if cloudHistory.length}
+        {@render list(cloudHistory, true)}
+      {:else}
+        <p>{t('暂无本机记录。')}</p>
+      {/if}
+    {:else if rows.length}
       {#if tab==='history'}
         {#each [...historyDays] as [date,items] (date)}<h2>{date}</h2>{@render list(items)}{/each}
       {:else}
@@ -314,4 +407,8 @@
   .editable-track{display:flex;align-items:center;gap:5px}
   .editable-track button{width:auto;flex:none}
   .editable-track .track-title{flex:1;min-width:0;overflow-wrap:anywhere}
+  .playlist-filter-bar{display:flex;align-items:center;gap:10px;margin:8px 0 10px}
+  .playlist-filter-bar input{flex:1;max-width:360px;font:inherit;font-size:13px;padding:7px 12px;background:var(--card);color:inherit;border:1px solid var(--border);border-radius:999px;outline:none}
+  .playlist-filter-bar input:focus{border-color:var(--accent)}
+  .playlist-filter-bar small{font-size:12px;color:var(--muted);white-space:nowrap}
 </style>

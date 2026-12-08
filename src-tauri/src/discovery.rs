@@ -964,6 +964,111 @@ pub async fn discover_cards(query: String, kind: String) -> Result<Vec<Item>, St
 }
 
 #[tauri::command]
+pub async fn account_history(app: tauri::AppHandle) -> Result<Vec<Item>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let auth = ytm_auth_headers(&app)
+            .ok_or_else(|| "请先登录 YouTube Music 账号以查看云端播放记录".to_string())?;
+        let j = request_hl_authed(
+            "browse",
+            json!({"browseId": "FEmusic_history"}),
+            "zh-CN",
+            Some(&auth),
+        )?;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for track in extract_collection_tracks(&j, "") {
+            if !track.id.is_empty() && seen.insert(track.id.clone()) {
+                out.push(track);
+            }
+        }
+        if let Some(tok) = find_collection_continuation(&j) {
+            if let Ok(page) = request_hl_authed(
+                "browse",
+                json!({"continuation": tok}),
+                "zh-CN",
+                Some(&auth),
+            ) {
+                for track in extract_collection_tracks(&page, "") {
+                    if !track.id.is_empty() && seen.insert(track.id.clone()) {
+                        out.push(track);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionPage {
+    cover: String,
+    cover_alternatives: Vec<String>,
+    header_artist: String,
+    tracks: Vec<Item>,
+    continuation: Option<String>,
+}
+
+#[tauri::command]
+pub async fn collection_page(
+    app: tauri::AppHandle,
+    id: String,
+    continuation: Option<String>,
+    header_artist: Option<String>,
+) -> Result<CollectionPage, String> {
+    let trimmed = id.trim();
+    let browse_id = if trimmed == "LM" {
+        "VLLM".to_owned()
+    } else if trimmed.starts_with("PL") || trimmed.starts_with("OLAK") || trimmed.starts_with("RD") {
+        format!("VL{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    let cont = continuation.filter(|s| !s.trim().is_empty());
+    if cont.is_none()
+        && (!(browse_id.starts_with("VL") || browse_id.starts_with("MPRE"))
+            || browse_id.len() > 180
+            || !browse_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+    {
+        return Err("无效的合辑".into());
+    }
+    let artist_hint = header_artist.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let auth = ytm_auth_headers(&app);
+        if let Some(tok) = cont {
+            let page = request_hl_authed("browse", json!({"continuation": tok}), "zh-CN", auth.as_ref())
+                .or_else(|_| request("browse", json!({"continuation": tok})))?;
+            let tracks = extract_collection_tracks(&page, &artist_hint);
+            let next = if tracks.is_empty() { None } else { find_collection_continuation(&page) };
+            return Ok(CollectionPage {
+                cover: String::new(),
+                cover_alternatives: Vec::new(),
+                header_artist: artist_hint,
+                tracks,
+                continuation: next,
+            });
+        }
+        let j = request_hl_authed("browse", json!({"browseId": &browse_id}), "zh-CN", auth.as_ref())
+            .or_else(|_| request("browse", json!({"browseId": &browse_id})))?;
+        let (details, ha) = collection_from_response_with_artist(&j);
+        let next = find_collection_continuation(&j);
+        Ok(CollectionPage {
+            cover: details.cover,
+            cover_alternatives: details.cover_alternatives,
+            header_artist: ha,
+            tracks: details.tracks,
+            continuation: next,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn collection_tracks(app: tauri::AppHandle, id: String) -> Result<Vec<Item>, String> {
     Ok(collection_details(app, id).await?.tracks)
 }

@@ -891,6 +891,14 @@
     void choose(c);
   }
 
+  let detailFilter = $state('');
+  let loadingMoreDetail = $state(false);
+  const filteredDetailTracks = $derived.by(() => {
+    const q = detailFilter.trim().toLowerCase();
+    if (!q) return tracks;
+    return tracks.filter(s => s.title.toLowerCase().includes(q) || (s.detail || '').toLowerCase().includes(q));
+  });
+
   async function choose(c: Card) {
     if (c.kind === 'artist' || c.id?.startsWith('UC')) {
       onopenartist?.(c.id, true);
@@ -902,45 +910,77 @@
     }
     const t = ++token;
     detail = c;
+    detailFilter = '';
+    loadingMoreDetail = false;
     tracks = [];
     collectionArt = null;
     loading = true;
     detailError = '';
+    const formatSong = (song: Card): Card => ({
+      ...song,
+      detail: song.detail || (c.kind === 'album' ? c.detail.split(' • ').slice(1).join(' • ') : ''),
+    });
     try {
       const cached: Card[] = JSON.parse(
         localStorage.getItem('browser-library-v3:' + c.id.replace(/^VL/, '')) ?? '[]'
       );
-      let rows = cached;
-      const isPrivateOrLiked = /^V?LLM$/i.test(c.id);
-      if (!rows.length && !isPrivateOrLiked) {
-        try {
-          const response = await invoke<Cover & { tracks: Card[] }>('collection_details', { id: c.id });
-          if (t !== token) return;
-          collectionArt = response;
-          rows = response.tracks;
-        } catch {
-          rows = [];
-        }
+      if (cached.length) {
+        tracks = cached.map(formatSong);
+        loading = false;
+        return;
       }
+      let rows: Card[] = [];
+      try {
+        type PageRes = Cover & { headerArtist?: string; tracks: Card[]; continuation?: string | null };
+        const page1 = await invoke<PageRes>('collection_page', { id: c.id });
+        if (t !== token) return;
+        collectionArt = page1;
+        rows = page1.tracks.map(formatSong);
+        tracks = rows;
+        if (rows.length) loading = false;
+        if (page1.continuation && rows.length) {
+          loadingMoreDetail = true;
+          let nextTok: string | null | undefined = page1.continuation;
+          let pages = 0;
+          const seen = new Set<string>();
+          while (nextTok && pages < 24 && !seen.has(nextTok) && t === token) {
+            seen.add(nextTok);
+            try {
+              const more = await invoke<PageRes>('collection_page', {
+                id: c.id,
+                continuation: nextTok,
+                headerArtist: page1.headerArtist || '',
+              });
+              if (t !== token) return;
+              if (!more.tracks.length) break;
+              const formatted = more.tracks.map(formatSong);
+              rows = [...rows, ...formatted];
+              tracks = rows;
+              nextTok = more.continuation;
+              pages++;
+            } catch { break; }
+          }
+          if (t === token) loadingMoreDetail = false;
+        }
+      } catch {
+        rows = [];
+      }
+      if (t !== token) return;
       if (!rows.length) {
         const accountRows = await invoke<Card[]>('account_collection', { id: c.id });
         if (t !== token) return;
-        rows = accountRows;
+        rows = accountRows.map(formatSong);
+        tracks = rows;
       }
       if (rows.length) {
         try {
           localStorage.setItem('browser-library-v3:' + c.id.replace(/^VL/, ''), JSON.stringify(rows));
         } catch {}
       }
-      if (t === token)
-        tracks = rows.map(song => ({
-          ...song,
-          detail: song.detail || (c.kind === 'album' ? c.detail.split(' • ').slice(1).join(' • ') : ''),
-        }));
     } catch (e) {
       if (t === token) detailError = String(e);
     } finally {
-      if (t === token) loading = false;
+      if (t === token) { loading = false; loadingMoreDetail = false; }
     }
   }
 
@@ -1365,16 +1405,27 @@
       <CollectionActions
         {busy}
         {downloading}
-        play={() => onqueue(tracks, 'play')}
-        shuffle={() => onqueue(tracks, 'play', undefined, true)}
-        next={() => onqueue(tracks, 'next')}
-        append={() => onqueue(tracks, 'append')}
-        download={() => ondownload(tracks)}
+        play={() => onqueue(filteredDetailTracks, 'play')}
+        shuffle={() => onqueue(filteredDetailTracks, 'play', undefined, true)}
+        next={() => onqueue(filteredDetailTracks, 'next')}
+        append={() => onqueue(filteredDetailTracks, 'append')}
+        download={() => ondownload(filteredDetailTracks)}
       />
+      <div style="display:flex;align-items:center;gap:10px;margin:8px 0 10px">
+        <input
+          type="search"
+          placeholder={t('在歌单内搜索歌曲或歌手…')}
+          bind:value={detailFilter}
+          style="flex:1;max-width:360px;font:inherit;font-size:13px;padding:7px 12px;background:var(--card);color:inherit;border:1px solid var(--border);border-radius:999px;outline:none"
+        />
+        <small style="font-size:12px;color:var(--muted);white-space:nowrap">
+          {detailFilter.trim() ? `${filteredDetailTracks.length} / ${tracks.length}` : `${tracks.length}`}{loadingMoreDetail ? ` · ${t('正在加载更多…')}` : ''}
+        </small>
+      </div>
       <ol>
-        {#each tracks as song, i}
+        {#each filteredDetailTracks as song, i}
           <li data-playing-row={song.id === current}>
-            <button use:prefetchSong={song.id} use:contextTrigger={() => coords => showTrackContextMenu(coords, song)} disabled={busy} onclick={() => onqueue(tracks, 'play', i)}>
+            <button use:prefetchSong={song.id} use:contextTrigger={() => coords => showTrackContextMenu(coords, song)} disabled={busy} onclick={() => onqueue(filteredDetailTracks, 'play', i)}>
               <small>{i + 1}</small>
               <span class="song-cover"><Artwork item={song} fallback={detail} /></span>
               <strong>{song.title}</strong>

@@ -880,6 +880,22 @@
       }
     }
 
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      quickSearchOpen = !quickSearchOpen;
+      if (quickSearchOpen) {
+        quickSearchQuery = '';
+        quickSearchResults = [];
+        void tick().then(() => quickSearchInput?.focus());
+      }
+      return;
+    }
+    if (event.key === 'Escape' && quickSearchOpen) {
+      event.preventDefault();
+      quickSearchOpen = false;
+      return;
+    }
+
     const shortcut = matchShortcut(event);
     if (!shortcut) return;
     switch (shortcut.action) {
@@ -1644,9 +1660,75 @@
     try { localStorage.setItem('desktop-local-playlists', JSON.stringify(next)); } catch {}
   }
 
+  type SyncedPlayback = {
+    songId: string;
+    title: string;
+    artist: string;
+    artwork: string;
+    positionMs: number;
+    durationMs: number;
+    updatedAt: number;
+    deviceName: string;
+    queue?: Array<{ id: string; title: string; artist: string; artwork: string }>;
+  };
+  let remoteContinuity = $state<SyncedPlayback | null>(null);
+  let dismissedContinuityKey = $state('');
+  let lastLocalPlaybackEpoch = $state(0);
+  let lastPushedSyncKey = '';
+
+  function buildLocalLastPlayback(): SyncedPlayback | null {
+    const song = playback.currentSong;
+    if (!song || !/^[\w-]{11}$/.test(song.id)) return null;
+    const queue = (playback.queueSongs ?? [])
+      .filter((s): s is Song => Boolean(s && /^[\w-]{11}$/.test(s.id)))
+      .slice(0, 100)
+      .map(s => ({ id: s.id, title: s.title, artist: s.detail || '', artwork: s.cover || '' }));
+    return {
+      songId: song.id,
+      title: song.title,
+      artist: song.detail || '',
+      artwork: song.cover || '',
+      positionMs: Math.max(0, Math.round((playback.position || 0) * 1000)),
+      durationMs: Math.max(0, Math.round((playback.duration || 0) * 1000)),
+      updatedAt: Math.floor(Date.now() / 1000),
+      deviceName: 'pc',
+      queue,
+    };
+  }
+
+  async function resumeRemoteContinuity() {
+    const lp = remoteContinuity;
+    if (!lp) return;
+    dismissedContinuityKey = `${lp.songId}:${lp.updatedAt}`;
+    remoteContinuity = null;
+    const tracks: Song[] = (lp.queue?.length ? lp.queue : [{ id: lp.songId, title: lp.title, artist: lp.artist, artwork: lp.artwork }])
+      .filter(x => /^[\w-]{11}$/.test(x.id))
+      .map(x => ({
+        id: x.id,
+        title: x.title || x.id,
+        detail: x.artist || '',
+        cover: x.artwork || `https://i.ytimg.com/vi/${x.id}/hqdefault.jpg`,
+      }));
+    const idx = Math.max(0, tracks.findIndex(x => x.id === lp.songId));
+    if (!tracks.length) return;
+    await queueSongs(tracks, 'play', idx);
+    if (lp.positionMs > 1500) {
+      setTimeout(() => { void control({ type: 'seek', value: lp.positionMs / 1000 }); }, 900);
+    }
+    showToast(`已从${lp.deviceName === 'android' ? '手机' : lp.deviceName}接力续播：${lp.title}`);
+  }
+
   $effect(() => {
     void blockedArtists;
+    const songId = playback.currentSong?.id ?? '';
+    const isPlaying = playback.playing;
     if (!isTauri()) return;
+    const pushKey = `${songId}:${isPlaying ? 1 : 0}:${Math.floor((playback.position || 0) / 15)}`;
+    const shouldPushPlayback = Boolean(songId) && pushKey !== lastPushedSyncKey;
+    if (shouldPushPlayback) {
+      lastPushedSyncKey = pushKey;
+      lastLocalPlaybackEpoch = Math.floor(Date.now() / 1000);
+    }
     try {
       const shortcuts = JSON.parse(localStorage.getItem('next-home-shortcuts') ?? localStorage.getItem('home-shortcuts-v1') ?? '[]');
       const pinnedIds = Array.isArray(shortcuts) ? shortcuts.map((x: { id?: string }) => x?.id).filter(Boolean) : [];
@@ -1668,10 +1750,189 @@
           lyricOffsets: offsets,
           customEqPresets: {},
           recapPlayCounts: {},
+          ...(shouldPushPlayback ? { lastPlayback: buildLocalLastPlayback() } : {}),
         },
       }).catch(() => {});
     } catch {}
   });
+
+  let cloudContinuityChecked = false;
+  $effect(() => {
+    if (windowBackground || !isTauri()) return;
+    let active = true;
+    const checkVault = async () => {
+      try {
+        const vault = await invoke<{ lastPlayback?: SyncedPlayback | null }>('lan_sync_get');
+        if (!active) return;
+        const lp = vault?.lastPlayback;
+        if (lp && lp.songId && lp.deviceName !== 'pc') {
+          const key = `${lp.songId}:${lp.updatedAt}`;
+          if (key !== dismissedContinuityKey && lp.updatedAt > lastLocalPlaybackEpoch && !(playback.playing && playback.currentSong?.id === lp.songId)) {
+            remoteContinuity = lp;
+            return;
+          }
+        }
+        // Cloud fallback once per session when idle and no LAN phone continuity
+        if (!cloudContinuityChecked && !remoteContinuity && !playback.playing) {
+          cloudContinuityChecked = true;
+          try {
+            const cloudItems = await invoke<Song[]>('account_history');
+            const latest = cloudItems?.[0];
+            if (active && latest && /^[\w-]{11}$/.test(latest.id) && latest.id !== playback.currentSong?.id) {
+              const cloudKey = `${latest.id}:cloud`;
+              if (cloudKey !== dismissedContinuityKey) {
+                remoteContinuity = {
+                  songId: latest.id,
+                  title: latest.title,
+                  artist: latest.detail || '',
+                  artwork: latest.cover || '',
+                  positionMs: 0,
+                  durationMs: 0,
+                  updatedAt: 0,
+                  deviceName: 'cloud',
+                  queue: cloudItems.slice(0, 30).map(s => ({ id: s.id, title: s.title, artist: s.detail || '', artwork: s.cover || '' })),
+                };
+              }
+            }
+          } catch {}
+        }
+      } catch {}
+    };
+    void checkVault();
+    const timer = setInterval(() => void checkVault(), 8000);
+    return () => { active = false; clearInterval(timer); };
+  });
+
+  // Global Ctrl+K Quick Search Spotlight
+  let quickSearchOpen = $state(false);
+  let quickSearchQuery = $state('');
+  let quickSearchLoading = $state(false);
+  let quickSearchResults = $state<Song[]>([]);
+  let quickSearchInput = $state<HTMLInputElement | null>(null);
+  let quickSearchTimer: ReturnType<typeof setTimeout> | undefined;
+  let quickSearchSeq = 0;
+  function onQuickSearchInput(val: string) {
+    quickSearchQuery = val;
+    clearTimeout(quickSearchTimer);
+    const q = val.trim();
+    if (!q) { quickSearchResults = []; quickSearchLoading = false; return; }
+    quickSearchLoading = true;
+    const seq = ++quickSearchSeq;
+    quickSearchTimer = setTimeout(async () => {
+      try {
+        const res = await invoke<{ songs?: Song[]; items?: Song[] }>('search_unified', { query: q, kind: 'song', hl: 'zh-CN' });
+        if (seq !== quickSearchSeq) return;
+        const rows = (res.songs?.length ? res.songs : res.items) ?? [];
+        quickSearchResults = rows.slice(0, 12);
+      } catch {
+        if (seq === quickSearchSeq) quickSearchResults = [];
+      } finally {
+        if (seq === quickSearchSeq) quickSearchLoading = false;
+      }
+    }, 240);
+  }
+
+  // Sleep Timer (minutes or End of Track) with 3s smooth volume fade-out
+  let sleepMenuOpen = $state(false);
+  let sleepEndsAt = $state<number | null>(null);
+  let sleepEndOfTrack = $state(false);
+  let sleepTrackGuardId = '';
+  let sleepRemainingSec = $state(0);
+  let sleepFading = false;
+
+  async function triggerSleepFadePause() {
+    if (sleepFading) return;
+    sleepFading = true;
+    sleepEndsAt = null;
+    sleepEndOfTrack = false;
+    sleepRemainingSec = 0;
+    const origVol = playback.volume > 0.02 ? playback.volume : 0.8;
+    try {
+      if (playback.playing) {
+        const steps = 6;
+        for (let i = 1; i <= steps; i++) {
+          const nextVol = Math.max(0.01, origVol * (1 - i / steps));
+          void setVolumeRealtime(nextVol, false);
+          await new Promise(r => setTimeout(r, 450));
+        }
+        await control({ type: 'pause' });
+        await new Promise(r => setTimeout(r, 150));
+        void setVolumeRealtime(origVol, true);
+        showToast(t('睡眠定时已到，已平滑暂停播放'));
+      }
+    } finally {
+      sleepFading = false;
+    }
+  }
+
+  function startSleepTimer(minutes: number | 'track' | null) {
+    sleepMenuOpen = false;
+    if (minutes === null) {
+      sleepEndsAt = null;
+      sleepEndOfTrack = false;
+      sleepRemainingSec = 0;
+      showToast(t('已关闭睡眠定时'));
+      return;
+    }
+    if (minutes === 'track') {
+      sleepEndsAt = null;
+      sleepEndOfTrack = true;
+      sleepTrackGuardId = playback.currentSong?.id ?? current;
+      sleepRemainingSec = 0;
+      showToast(t('将在播完当前歌曲后平滑停止'));
+      return;
+    }
+    sleepEndOfTrack = false;
+    sleepEndsAt = Date.now() + minutes * 60_000;
+    sleepRemainingSec = minutes * 60;
+    showToast(`${t('睡眠定时已开启')} · ${minutes} min`);
+  }
+
+  $effect(() => {
+    if (!sleepEndsAt) return;
+    const id = setInterval(() => {
+      if (!sleepEndsAt) return;
+      const left = Math.max(0, Math.ceil((sleepEndsAt - Date.now()) / 1000));
+      sleepRemainingSec = left;
+      if (left <= 0) {
+        void triggerSleepFadePause();
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  });
+
+  $effect(() => {
+    if (!sleepEndOfTrack) return;
+    const curId = playback.currentSong?.id ?? current;
+    if (sleepTrackGuardId && curId && curId !== sleepTrackGuardId) {
+      void triggerSleepFadePause();
+    }
+  });
+
+  // Lyrics manual-scroll 4s hold before resuming follow
+  let lyricManualTimer: ReturnType<typeof setTimeout> | undefined;
+  function pauseLyricFollowTemporarily() {
+    lyricFollow = false;
+    clearTimeout(lyricManualTimer);
+    lyricManualTimer = setTimeout(() => {
+      lyricFollow = true;
+    }, 4000);
+  }
+  function jumpBackToActiveLyric() {
+    clearTimeout(lyricManualTimer);
+    lyricFollow = true;
+    if (lyricIndex >= 0 && activeLine && lyricsContainer) {
+      void tick().then(() => {
+        if (!activeLine || !lyricsContainer) return;
+        const cr = lyricsContainer.getBoundingClientRect();
+        const lr = activeLine.getBoundingClientRect();
+        lyricsContainer.scrollTo({
+          top: Math.max(0, lyricsContainer.scrollTop + (lr.top - cr.top) - cr.height / 2 + lr.height / 2),
+          behavior: 'smooth',
+        });
+      });
+    }
+  }
   let lyricSelection = $state('auto');
   let lyricOffset = $state(0);
   const lyricTrack = $derived(currentSongId ? 'online:' + currentSongId : current ? 'local:' + current : '');
@@ -2596,6 +2857,11 @@
         scheduleRefresh();
       }
     };
+    let unlistenBgOverlay: Promise<() => void> | null = isTauri()
+      ? listen('overlay-bg-refresh', () => {
+          void refresh(true);
+        })
+      : null;
     const onVis = () => {
       if (!document.hidden && windowBackground) windowBackground = false;
       wakeIfActive();
@@ -3182,7 +3448,7 @@
             <button class="back-button" onclick={closeNow}>{#if theater}<Minimize2 size={17}/>{:else}<ChevronLeft size={20}/>{/if} {t(theater ? '退出剧院' : '返回')}</button>
             {#if theater && appearance.theaterClock && appearance.clockSide==='left'}<time class="theater-clock left">{theaterTime}</time>{/if}
             <h1>{t('正在播放')}</h1>
-            <div style="display:flex;gap:8px;align-items:center;margin-left:auto;">
+            <div class="now-head-actions">
               {#if currentSongId}
                 <button class="pill" onclick={() => { immersiveStartKaraoke = true; immersiveOpen = true; }} disabled={!current} title={t('打开原唱音高图 + 麦克风降噪实时打分')}><MicVocal size={15}/> {t('K歌音准评分')}</button>
               {/if}
@@ -3748,8 +4014,13 @@
                 class="lyrics"
                 bind:this={lyricsContainer}
                 style:--lyric-scale={lyricFontScale / 100}
-                onwheel={() => { if (lyricFollow) lyricFollow = false; }}
+                onwheel={pauseLyricFollowTemporarily}
               >
+                {#if lyricVersion.synced && !lyricFollow && lyricIndex >= 0}
+                  <button class="pill lyric-return-pill" onclick={jumpBackToActiveLyric}>
+                    <LocateFixed size={13}/> {t('回到当前歌词')}
+                  </button>
+                {/if}
                 {#key `${currentSongId}:${lyricVersion.id}`}
                 <div class="track-enter-lyrics">
                 {#each lyricVersion.lines as line, index}
@@ -3765,6 +4036,7 @@
                       disabled={busy}
                     >
                       {@render lyricContent(line,index,true)}
+                      <span class="lyric-ts">{time(Math.max(0, line.time + lyricOffset))} ▶</span>
                     </button>
                   {:else}
                     <button
@@ -3772,7 +4044,7 @@
                       class:is-background={Boolean(line.background)}
                       onclick={() => control({type: 'seek', value: Math.max(0, line.time + lyricOffset)})}
                       disabled={busy}
-                    >{@render lyricContent(line,index,false)}</button>
+                    >{@render lyricContent(line,index,false)}<span class="lyric-ts">{time(Math.max(0, line.time + lyricOffset))} ▶</span></button>
                   {/if}
                 {/each}
                 </div>
@@ -4019,6 +4291,19 @@
   {#if notice}
     <div class="notice" role="alert"><span>{notice}</span><button class="icon" aria-label="关闭提示" onclick={() => { error = ''; dismissedPlaybackError = playback.error; }}><X size={17}/></button></div>
   {/if}
+  {#if remoteContinuity && !remoteStatus?.connectedHost}
+    <div class="transfer-status" role="status">
+      <span>
+        <strong>{t('跨端同步')} · {remoteContinuity.deviceName === 'android' ? t('来自手机') : remoteContinuity.deviceName === 'cloud' ? t('云端最近播放') : remoteContinuity.deviceName}</strong>
+        · {remoteContinuity.title}{remoteContinuity.artist ? ` — ${remoteContinuity.artist}` : ''}
+        {#if remoteContinuity.positionMs > 0} ({Math.floor(remoteContinuity.positionMs / 60000)}:{String(Math.floor((remoteContinuity.positionMs / 1000) % 60)).padStart(2, '0')}){/if}
+      </span>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+        <button class="pill" onclick={() => void resumeRemoteContinuity()}>{t('接力续播')}</button>
+        <button class="pill" onclick={() => { if (remoteContinuity) dismissedContinuityKey = remoteContinuity.deviceName === 'cloud' ? `${remoteContinuity.songId}:cloud` : `${remoteContinuity.songId}:${remoteContinuity.updatedAt}`; remoteContinuity = null; }}>{t('忽略')}</button>
+      </div>
+    </div>
+  {/if}
   {#if remoteStatus?.connectedHost}
     {@const rSnap = remoteStatus.snapshot}
     <div class="transfer-status" role="status">
@@ -4097,6 +4382,29 @@
         oninput={event => setVolumeRealtime(event.currentTarget.valueAsNumber, false)}
         onchange={event => setVolumeRealtime(event.currentTarget.valueAsNumber, true)}
         onpointerup={() => { if (volumeDraft !== null) setVolumeRealtime(volumeDraft, true); }}/></label>
+      <div style="position:relative">
+        <button
+          class="icon"
+          aria-label={t('睡眠定时')}
+          title={sleepEndOfTrack ? t('播完当前歌曲') : sleepEndsAt ? `${t('睡眠定时')} · ${Math.ceil(sleepRemainingSec / 60)}m` : t('睡眠定时')}
+          aria-pressed={sleepMenuOpen || sleepEndOfTrack || Boolean(sleepEndsAt)}
+          onclick={() => { sleepMenuOpen = !sleepMenuOpen; }}
+        >
+          <Timer size={17}/>
+        </button>
+        {#if sleepMenuOpen}
+          <div class="sleep-popover" role="dialog" aria-label={t('睡眠定时')}>
+            <strong>{t('睡眠定时')}{#if sleepEndsAt} · {Math.floor(sleepRemainingSec / 60)}:{String(sleepRemainingSec % 60).padStart(2, '0')}{:else if sleepEndOfTrack} · {t('播完当前歌曲')}{/if}</strong>
+            <button class="pill" onclick={() => startSleepTimer(15)}>15 min</button>
+            <button class="pill" onclick={() => startSleepTimer(30)}>30 min</button>
+            <button class="pill" onclick={() => startSleepTimer(60)}>60 min</button>
+            <button class="pill" onclick={() => startSleepTimer('track')}>{t('播完当前歌曲')}</button>
+            {#if sleepEndsAt || sleepEndOfTrack}
+              <button class="pill" onclick={() => startSleepTimer(null)}>{t('关闭定时')}</button>
+            {/if}
+          </div>
+        {/if}
+      </div>
       <button
         class="icon"
         aria-label="播放速度、音高调整与混响"
@@ -4302,6 +4610,50 @@
     onclearupcoming={() => void control({ type: 'clear_upcoming' })}
     onclose={() => (contextRequest = null)}
   />
+  {#if quickSearchOpen}
+    <div class="quick-search-backdrop" role="presentation" onclick={() => (quickSearchOpen = false)}>
+      <div class="quick-search-modal" role="dialog" aria-label={t('快速搜歌')} onclick={e => e.stopPropagation()}>
+        <div class="quick-search-head">
+          <Search size={17} />
+          <input
+            bind:this={quickSearchInput}
+            type="search"
+            placeholder={t('输入歌名或歌手，回车直接播放 (Esc 关闭)…')}
+            value={quickSearchQuery}
+            oninput={e => onQuickSearchInput(e.currentTarget.value)}
+            onkeydown={e => {
+              if (e.key === 'Enter' && quickSearchResults.length) {
+                e.preventDefault();
+                const first = quickSearchResults[0];
+                quickSearchOpen = false;
+                void playOnline(first);
+              }
+            }}
+          />
+          <button class="icon" aria-label={t('关闭')} onclick={() => (quickSearchOpen = false)}><X size={16} /></button>
+        </div>
+        <div class="quick-search-body">
+          {#if quickSearchLoading}
+            <p class="quick-search-empty">{t('正在加载…')}</p>
+          {:else if quickSearchResults.length}
+            {#each quickSearchResults as song (song.id)}
+              <div class="quick-search-row">
+                <button class="quick-search-play" onclick={() => { quickSearchOpen = false; void playOnline(song); }}>
+                  <span class="radio-cover"><Artwork item={song} /></span>
+                  <span class="queue-text"><strong>{song.title}</strong>{#if song.detail}<small>{song.detail}</small>{/if}</span>
+                </button>
+                <button class="pill" title={t('下一首播放')} onclick={() => { void queueSongs([song], 'next'); showToast(`${t('下一首播放')}: ${song.title}`); }}>{t('插播')}</button>
+              </div>
+            {/each}
+          {:else if quickSearchQuery.trim()}
+            <p class="quick-search-empty">{t('没有找到匹配的曲目')}</p>
+          {:else}
+            <p class="quick-search-empty">{t('按 Ctrl+K 可在任意页面随时快速搜歌或插播')}</p>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {/if}
   {#if listenTogetherOpen}
     {#await import('./ListenTogetherDialog.svelte') then { default: ListenTogetherDialog }}
     <ListenTogetherDialog

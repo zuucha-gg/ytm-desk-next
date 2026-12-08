@@ -10,6 +10,29 @@ pub const LAN_HUB_PORT: u16 = 27188;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+pub struct SyncTrack {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub artwork: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LastPlaybackSync {
+    pub song_id: String,
+    pub title: String,
+    pub artist: String,
+    pub artwork: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub updated_at: u64,
+    pub device_name: String,
+    pub queue: Vec<SyncTrack>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct LanSyncVault {
     pub updated_at: u64,
     pub pinned_ids: Vec<String>,
@@ -17,6 +40,7 @@ pub struct LanSyncVault {
     pub lyric_offsets: BTreeMap<String, f64>,
     pub custom_eq_presets: BTreeMap<String, serde_json::Value>,
     pub recap_play_counts: BTreeMap<String, u64>,
+    pub last_playback: Option<LastPlaybackSync>,
 }
 
 static VAULT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -82,6 +106,20 @@ fn merge_vaults(local: &LanSyncVault, incoming: &LanSyncVault) -> LanSyncVault {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let last_playback = match (&local.last_playback, &incoming.last_playback) {
+        (Some(a), Some(b)) => {
+            if !b.song_id.trim().is_empty() && b.updated_at >= a.updated_at {
+                Some(b.clone())
+            } else if !a.song_id.trim().is_empty() {
+                Some(a.clone())
+            } else {
+                None
+            }
+        }
+        (Some(a), None) if !a.song_id.trim().is_empty() => Some(a.clone()),
+        (None, Some(b)) if !b.song_id.trim().is_empty() => Some(b.clone()),
+        _ => None,
+    };
     LanSyncVault {
         updated_at: now.max(local.updated_at).max(incoming.updated_at),
         pinned_ids: pins.into_iter().collect(),
@@ -89,6 +127,7 @@ fn merge_vaults(local: &LanSyncVault, incoming: &LanSyncVault) -> LanSyncVault {
         lyric_offsets: offsets,
         custom_eq_presets: eqs,
         recap_play_counts: recap,
+        last_playback,
     }
 }
 
@@ -236,6 +275,21 @@ pub fn spawn(app: AppHandle) {
                             .ok();
                         if let Some(s) = snap {
                             let song = s.current_song.as_ref();
+                            let queue: Vec<_> = s
+                                .queue_songs
+                                .iter()
+                                .flatten()
+                                .filter(|x| crate::catalog::valid_id(&x.id))
+                                .take(100)
+                                .map(|x| {
+                                    serde_json::json!({
+                                        "id": x.id,
+                                        "title": x.title,
+                                        "artist": x.detail,
+                                        "artwork": x.cover,
+                                    })
+                                })
+                                .collect();
                             respond_json(
                                 req,
                                 200,
@@ -250,6 +304,7 @@ pub fn spawn(app: AppHandle) {
                                     "artist": song.map(|x| x.detail.as_str()).unwrap_or(""),
                                     "album": "",
                                     "artwork": song.map(|x| x.cover.as_str()).unwrap_or(""),
+                                    "queue": queue,
                                     "karaokeReady": crate::karaoke::karaoke_status(app_clone.clone()).model_installed,
                                 }),
                             );
