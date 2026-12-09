@@ -44,7 +44,7 @@
   } | null>(null);
   let updateError = $state('');
   let updateInstallMsg = $state('');
-  const ver = $derived(version || '1.1.3');
+  const ver = $derived(version || '1.1.4');
 
   function toggleIncludePreview(next: boolean) {
     includePreview = next;
@@ -82,9 +82,25 @@
 
   const releases = [
     {
+      ver: '1.1.4',
+      date: '10 Dec 2026',
+      current: true,
+      sections: [
+        {
+          title: '1.1.4 主题焕新与歌单同步：空气玻璃/象牙陶土双模式、自动歌单同步与一键加入账号歌单',
+          items: [
+            '双端新增「空气玻璃 · 浅色/深色」与「象牙陶土 · 浅色/深色」4 套主题，全面优化浅/深色阅读对比度与排版层次。',
+            'PC 端沉浸模式全面适配新主题，修复黑胶模式封面变正方形的问题，并将柱状/波形/环形律动条升级为按主题定制的多段渐变色彩。',
+            'PC 端新增 YouTube Music 账号歌单后台自动同步（启动、切回前台与定时刷新）及歌单详情「先显缓存再后台刷新」，彻底解决曲目数滞后少歌问题。',
+            'PC 右键菜单与 Android 长按菜单同步新增「将此歌曲加入歌单」并直接写入云端 YouTube Music 账号歌单（自动校验重复与完整会话鉴权）。',
+          ],
+        },
+      ],
+    },
+    {
       ver: '1.1.3',
       date: '08 Dec 2026',
-      current: true,
+      current: false,
       sections: [
         {
           title: '1.1.3 体验全面升级：跨端无感续播、大歌单秒开、Ctrl+K 搜歌与单手手势',
