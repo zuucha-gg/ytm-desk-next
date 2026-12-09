@@ -309,6 +309,8 @@ pub fn run() {
                 catalog::prepare_radio_song,
                 catalog::prefetch_online_song,
                 discovery::account_history,
+                discovery::account_playlists,
+                discovery::account_playlist_add_song,
                 discovery::collection_page,
                 playback_state,
                 add_audio,

@@ -109,7 +109,7 @@
     if (!list) return;
     const targetId = list.id;
     await run(async () => {
-      await invoke('cloud_playlist_add_item', { playlistId: targetId, videoId: song.id });
+      await invoke('account_playlist_add_song', { playlistId: targetId, videoId: song.id });
       addSongOpen = false;
       addSongQuery = '';
       addSongResults = [];

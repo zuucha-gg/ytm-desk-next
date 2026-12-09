@@ -792,6 +792,24 @@
     const onShortcutsSync = () => {
       shortcuts = loadStoredShortcuts();
     };
+    const onPlaylistsSync = (e: Event) => {
+      const detail = (e as CustomEvent<Card[]>).detail;
+      if (Array.isArray(detail) && detail.length > 0) {
+        library = detail.map(c => ({
+          ...c,
+          kind: 'playlist',
+          id: c.id.startsWith('VL') ? c.id : 'VL' + c.id,
+        }));
+      }
+    };
+    const onPlaylistMutated = (e: Event) => {
+      const id = (e as CustomEvent<{ id?: string }>).detail?.id;
+      if (id && collection && collection.id.replace(/^VL/, '') === id.replace(/^VL/, '')) {
+        void openCollection(collection);
+      }
+    };
+    window.addEventListener('ytm-playlists-updated', onPlaylistsSync);
+    window.addEventListener('ytm-playlist-mutated', onPlaylistMutated);
     window.addEventListener('ytm-shortcuts-updated', onShortcutsSync);
     try {
       const saved = JSON.parse(localStorage.getItem(layoutKey) ?? '{}');
@@ -803,7 +821,7 @@
       library = JSON.parse(localStorage.getItem('browser-library:lists') ?? '[]').map((c: Card) => ({
         ...c,
         kind: 'playlist',
-        id: 'VL' + c.id,
+        id: c.id.startsWith('VL') ? c.id : 'VL' + c.id,
       }));
     } catch {}
     try {
@@ -828,6 +846,8 @@
     });
     return () => {
       live = false;
+      window.removeEventListener('ytm-playlists-updated', onPlaylistsSync);
+      window.removeEventListener('ytm-playlist-mutated', onPlaylistMutated);
       window.removeEventListener('ytm-shortcuts-updated', onShortcutsSync);
     };
   });
@@ -921,13 +941,11 @@
       detail: song.detail || (c.kind === 'album' ? c.detail.split(' • ').slice(1).join(' • ') : ''),
     });
     try {
-      const cached: Card[] = JSON.parse(
-        localStorage.getItem('browser-library-v3:' + c.id.replace(/^VL/, '')) ?? '[]'
-      );
+      const cacheKey = 'browser-library-v3:' + c.id.replace(/^VL/, '');
+      const cached: Card[] = JSON.parse(localStorage.getItem(cacheKey) ?? '[]');
       if (cached.length) {
         tracks = cached.map(formatSong);
         loading = false;
-        return;
       }
       let rows: Card[] = [];
       try {
@@ -936,8 +954,12 @@
         if (t !== token) return;
         collectionArt = page1;
         rows = page1.tracks.map(formatSong);
-        tracks = rows;
-        if (rows.length) loading = false;
+        if (rows.length && (!cached.length || !page1.continuation || rows.length >= cached.length)) {
+          tracks = rows;
+          loading = false;
+        } else if (rows.length) {
+          loading = false;
+        }
         if (page1.continuation && rows.length) {
           loadingMoreDetail = true;
           let nextTok: string | null | undefined = page1.continuation;
@@ -955,12 +977,15 @@
               if (!more.tracks.length) break;
               const formatted = more.tracks.map(formatSong);
               rows = [...rows, ...formatted];
-              tracks = rows;
+              if (!cached.length || rows.length >= cached.length) tracks = rows;
               nextTok = more.continuation;
               pages++;
             } catch { break; }
           }
-          if (t === token) loadingMoreDetail = false;
+          if (t === token) {
+            loadingMoreDetail = false;
+            if (rows.length) tracks = rows;
+          }
         }
       } catch {
         rows = [];

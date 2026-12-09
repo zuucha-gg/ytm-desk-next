@@ -280,6 +280,8 @@
   let desktop = $state<DesktopStatus>();
   let desktopBusy = $state(false);
   let sidebarPlaylists = $state<Song[]>([]);
+  let playlistsSyncing = false;
+  let lastPlaylistSyncAt = 0;
   function loadSidebarPlaylists() {
     try {
       const remote = JSON.parse(localStorage.getItem('browser-library:lists') ?? '[]');
@@ -296,6 +298,62 @@
         sidebarPlaylists = list;
       }
     } catch {}
+  }
+  async function syncAccountPlaylists(silent = true) {
+    if (!isTauri() || playlistsSyncing) return;
+    playlistsSyncing = true;
+    try {
+      const remote = await invoke<Song[]>('account_playlists');
+      if (Array.isArray(remote) && remote.length > 0) {
+        const seen = new Set<string>();
+        const list: Song[] = [];
+        const stored: Array<{ id: string; title: string; detail: string; cover: string; kind: string }> = [];
+        for (const c of remote) {
+          if (typeof c?.id !== 'string' || typeof c?.title !== 'string') continue;
+          const id = c.id.startsWith('VL') ? c.id : 'VL' + c.id;
+          if (seen.has(id)) continue;
+          seen.add(id);
+          list.push({ ...c, kind: 'playlist', id });
+          stored.push({
+            id: id.startsWith('VL') ? id.slice(2) : id,
+            title: c.title,
+            detail: c.detail || '',
+            cover: c.cover || '',
+            kind: 'playlist',
+          });
+        }
+        if (list.length > 0) {
+          sidebarPlaylists = list;
+          lastPlaylistSyncAt = Date.now();
+          try {
+            localStorage.setItem('browser-library:lists', JSON.stringify(stored));
+          } catch {}
+          window.dispatchEvent(new CustomEvent('ytm-playlists-updated', { detail: list }));
+          if (!silent) showToast(`已同步 ${list.length} 个账号歌单`);
+        }
+      } else if (!silent) {
+        showToast('未检测到账号歌单，请先登录 YouTube Music');
+      }
+    } catch (reason) {
+      if (!silent) showToast(String(reason));
+    } finally {
+      playlistsSyncing = false;
+    }
+  }
+  async function handleContextAddToPlaylist(item: ContextMenuItem, playlist: ContextMenuItem) {
+    showToast(`正在将「${item.title}」加入「${playlist.title}」…`);
+    try {
+      await invoke('account_playlist_add_song', { playlistId: playlist.id, videoId: item.id });
+      const bareId = playlist.id.replace(/^(?:VL)+/, '');
+      try { localStorage.removeItem('browser-library-v3:' + bareId); } catch {}
+      window.dispatchEvent(new CustomEvent('ytm-playlist-mutated', { detail: { id: playlist.id } }));
+      showToast(`已将「${item.title}」加入歌单「${playlist.title}」并同步至账号`);
+      void syncAccountPlaylists(true);
+    } catch (reason) {
+      const msg = String(reason);
+      error = msg;
+      showToast(msg);
+    }
   }
   let locale = $state(readLocale());
   const t = $derived.by(() => { const language = locale; return (text:string)=>translate(language,text); });
@@ -2891,11 +2949,26 @@
     const updatePollTimer = window.setInterval(() => {
       if (!closed && !document.hidden) void checkAppUpdateSilently();
     }, 4 * 60 * 60 * 1000);
+    const playlistInitTimer = window.setTimeout(() => {
+      if (!closed) void syncAccountPlaylists(true);
+    }, 1500);
+    const playlistPollTimer = window.setInterval(() => {
+      if (!closed && !document.hidden) void syncAccountPlaylists(true);
+    }, 5 * 60 * 1000);
+    const onFocusPlaylistSync = () => {
+      if (!closed && Date.now() - lastPlaylistSyncAt > 60_000) {
+        void syncAccountPlaylists(true);
+      }
+    };
+    window.addEventListener('focus', onFocusPlaylistSync);
     return () => {
       closed = true;
       window.clearTimeout(timer);
       window.clearTimeout(updateInitTimer);
       window.clearInterval(updatePollTimer);
+      window.clearTimeout(playlistInitTimer);
+      window.clearInterval(playlistPollTimer);
+      window.removeEventListener('focus', onFocusPlaylistSync);
       document.removeEventListener('visibilitychange', onVis);
       unlistenPower?.();
       unlistenLtSync?.();
@@ -4568,6 +4641,7 @@
     request={contextRequest}
     {favoriteIds}
     {downloadedIds}
+    playlists={sidebarPlaylists}
     translate={t}
     onplay={handleContextPlay}
     onshuffle={async (item, tracks) => {
@@ -4599,6 +4673,8 @@
     onqueueappend={(item, tracks) => handleContextQueue(item, 'append', tracks)}
     onradio={handleContextRadio}
     ontogglefavorite={item => toggleFavorite(item as Song)}
+    onaddtoplaylist={handleContextAddToPlaylist}
+    onsyncplaylists={() => void syncAccountPlaylists(false)}
     ondownload={handleContextDownload}
     oncopyshare={handleContextCopyShare}
     onopenweb={handleContextOpenWeb}

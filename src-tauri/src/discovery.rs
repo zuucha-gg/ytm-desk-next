@@ -135,61 +135,174 @@ fn sha1_hex(input: &[u8]) -> String {
     format!("{:08x}{:08x}{:08x}{:08x}{:08x}", h[0], h[1], h[2], h[3], h[4])
 }
 
+#[derive(Clone, Default)]
+struct YtmSessionMeta {
+    auth_user: String,
+    page_id: Option<String>,
+    visitor_data: Option<String>,
+    api_key: Option<String>,
+    client_version: String,
+}
+
+#[derive(Clone)]
+struct YtmCookies {
+    cookie: String,
+    sapisid: Option<String>,
+    sapisid_1p: Option<String>,
+    sapisid_3p: Option<String>,
+    meta: YtmSessionMeta,
+}
+
 static YTM_AUTH_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<Option<(String, String, std::time::Instant)>>,
+    std::sync::Mutex<Option<(YtmCookies, std::time::Instant)>>,
 > = std::sync::OnceLock::new();
 
-fn build_sapisid_auth(cookie: String, sid: &str) -> Option<(String, String)> {
+fn extract_ytcfg_str(html: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = html.find(&needle)? + needle.len();
+    let rest = &html[start..];
+    let end = rest.find('"')?;
+    let val = rest[..end].trim();
+    if val.is_empty() { None } else { Some(val.to_owned()) }
+}
+
+fn fetch_ytm_session_meta(cookie: &str) -> YtmSessionMeta {
+    let mut meta = YtmSessionMeta {
+        auth_user: "0".into(),
+        page_id: None,
+        visitor_data: None,
+        api_key: None,
+        client_version: "1.20251119.01.00".into(),
+    };
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .http_status_as_error(false);
+    if let Some(proxy_url) = crate::settings_tools::current_proxy() {
+        if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
+            builder = builder.proxy(Some(proxy));
+        }
+    }
+    let agent: ureq::Agent = builder.build().into();
+    let Ok(mut resp) = agent
+        .get("https://music.youtube.com/")
+        .header("Cookie", cookie)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .call()
+    else {
+        return meta;
+    };
+    let Ok(html) = resp.body_mut().with_config().limit(2_500_000).read_to_string() else {
+        return meta;
+    };
+    if let Some(v) = extract_ytcfg_str(&html, "SESSION_INDEX") {
+        meta.auth_user = v;
+    }
+    if let Some(v) = extract_ytcfg_str(&html, "DELEGATED_SESSION_ID") {
+        meta.page_id = Some(v);
+    }
+    if let Some(v) = extract_ytcfg_str(&html, "VISITOR_DATA") {
+        meta.visitor_data = Some(v);
+    }
+    if let Some(v) = extract_ytcfg_str(&html, "INNERTUBE_API_KEY") {
+        meta.api_key = Some(v);
+    }
+    if let Some(v) = extract_ytcfg_str(&html, "INNERTUBE_CLIENT_VERSION") {
+        meta.client_version = v;
+    }
+    meta
+}
+
+fn build_sapisid_auth(c: &YtmCookies) -> Option<(String, String)> {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs();
     let origin = "https://music.youtube.com";
-    let hash = sha1_hex(format!("{ts} {sid} {origin}").as_bytes());
-    let auth = format!("SAPISIDHASH {ts}_{hash} SAPISID1PHASH {ts}_{hash} SAPISID3PHASH {ts}_{hash}");
-    Some((cookie, auth))
+    let mut parts = Vec::new();
+    if let Some(sid) = c.sapisid.as_deref().or(c.sapisid_3p.as_deref()) {
+        let h = sha1_hex(format!("{ts} {sid} {origin}").as_bytes());
+        parts.push(format!("SAPISIDHASH {ts}_{h}"));
+    }
+    if let Some(sid1) = c.sapisid_1p.as_deref() {
+        let h1 = sha1_hex(format!("{ts} {sid1} {origin}").as_bytes());
+        parts.push(format!("SAPISID1PHASH {ts}_{h1}"));
+    }
+    if let Some(sid3) = c.sapisid_3p.as_deref() {
+        let h3 = sha1_hex(format!("{ts} {sid3} {origin}").as_bytes());
+        parts.push(format!("SAPISID3PHASH {ts}_{h3}"));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some((c.cookie.clone(), parts.join(" ")))
 }
 
-fn extract_cookies_from_window(win: &tauri::WebviewWindow) -> Option<(String, String)> {
+fn extract_cookies_from_window(win: &tauri::WebviewWindow) -> Option<YtmCookies> {
     let cookies = win
         .cookies_for_url("https://music.youtube.com/".parse().ok()?)
         .ok()?;
     let mut sapisid: Option<String> = None;
+    let mut sapisid_1p: Option<String> = None;
+    let mut sapisid_3p: Option<String> = None;
     let mut pairs = Vec::new();
     for c in &cookies {
         let name = c.name();
         let val = c.value();
         if !name.is_empty() && !val.is_empty() {
-            if name == "__Secure-3PAPISID" || (name == "SAPISID" && sapisid.is_none()) {
-                sapisid = Some(val.to_owned());
+            match name {
+                "SAPISID" => sapisid = Some(val.to_owned()),
+                "__Secure-1PAPISID" => sapisid_1p = Some(val.to_owned()),
+                "__Secure-3PAPISID" => sapisid_3p = Some(val.to_owned()),
+                _ => {}
             }
             pairs.push(format!("{name}={val}"));
         }
     }
-    let sid = sapisid?;
-    if pairs.is_empty() {
+    if pairs.is_empty() || (sapisid.is_none() && sapisid_3p.is_none() && sapisid_1p.is_none()) {
         return None;
     }
-    Some((pairs.join("; "), sid))
+    let cookie = pairs.join("; ");
+    Some(YtmCookies {
+        cookie,
+        sapisid,
+        sapisid_1p,
+        sapisid_3p,
+        meta: YtmSessionMeta {
+            auth_user: "0".into(),
+            page_id: None,
+            visitor_data: None,
+            api_key: None,
+            client_version: "1.20251119.01.00".into(),
+        },
+    })
 }
 
-fn ytm_auth_headers(app: &tauri::AppHandle) -> Option<(String, String)> {
+fn ytm_auth_session(app: &tauri::AppHandle, with_meta: bool) -> Option<(String, String, YtmSessionMeta)> {
     use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
     let cache = YTM_AUTH_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((cookie, sid, fetched_at)) = guard.as_ref() {
+    if let Ok(mut guard) = cache.lock() {
+        if let Some((cookies, fetched_at)) = guard.as_mut() {
             if fetched_at.elapsed() < Duration::from_secs(900) {
-                return build_sapisid_auth(cookie.clone(), sid);
+                if with_meta && cookies.meta.visitor_data.is_none() && cookies.meta.page_id.is_none() {
+                    cookies.meta = fetch_ytm_session_meta(&cookies.cookie);
+                }
+                let (c, a) = build_sapisid_auth(cookies)?;
+                return Some((c, a, cookies.meta.clone()));
             }
         }
     }
     for label in ["music-account", "account-home", "ytm-web", "account-collection", "main"] {
         if let Some(win) = app.get_webview_window(label) {
-            if let Some((cookie, sid)) = extract_cookies_from_window(&win) {
-                if let Ok(mut guard) = cache.lock() {
-                    *guard = Some((cookie.clone(), sid.clone(), std::time::Instant::now()));
+            if let Some(mut cookies) = extract_cookies_from_window(&win) {
+                if with_meta {
+                    cookies.meta = fetch_ytm_session_meta(&cookies.cookie);
                 }
-                return build_sapisid_auth(cookie, &sid);
+                let (c, a) = build_sapisid_auth(&cookies)?;
+                let meta = cookies.meta.clone();
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = Some((cookies, std::time::Instant::now()));
+                }
+                return Some((c, a, meta));
             }
         }
     }
@@ -215,20 +328,97 @@ fn ytm_auth_headers(app: &tauri::AppHandle) -> Option<(String, String)> {
         .ok()?;
     let mut found = None;
     for _ in 0..15 {
-        if let Some(pair) = extract_cookies_from_window(&win) {
-            found = Some(pair);
+        if let Some(cookies) = extract_cookies_from_window(&win) {
+            found = Some(cookies);
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     let _ = win.close();
-    if let Some((cookie, sid)) = found {
-        if let Ok(mut guard) = cache.lock() {
-            *guard = Some((cookie.clone(), sid.clone(), std::time::Instant::now()));
+    if let Some(mut cookies) = found {
+        if with_meta {
+            cookies.meta = fetch_ytm_session_meta(&cookies.cookie);
         }
-        return build_sapisid_auth(cookie, &sid);
+        let (c, a) = build_sapisid_auth(&cookies)?;
+        let meta = cookies.meta.clone();
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((cookies, std::time::Instant::now()));
+        }
+        return Some((c, a, meta));
     }
     None
+}
+
+fn ytm_auth_headers(app: &tauri::AppHandle) -> Option<(String, String)> {
+    ytm_auth_session(app, false).map(|(c, a, _)| (c, a))
+}
+
+fn request_ytm_authed_strict(
+    endpoint: &str,
+    mut body: Value,
+    hl: &str,
+    cookie: &str,
+    auth_hdr: &str,
+    meta: &YtmSessionMeta,
+) -> Result<Value, String> {
+    let lang = if hl.trim().is_empty() { "en" } else { hl.trim() };
+    let mut ctx = json!({
+        "client": {
+            "clientName": "WEB_REMIX",
+            "clientVersion": meta.client_version,
+            "hl": lang
+        }
+    });
+    if let Some(ref pid) = meta.page_id {
+        ctx["user"] = json!({ "onBehalfOfUser": pid });
+    }
+    body["context"] = ctx;
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .http_status_as_error(false);
+    if let Some(proxy_url) = crate::settings_tools::current_proxy() {
+        if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
+            builder = builder.proxy(Some(proxy));
+        }
+    }
+    let agent: ureq::Agent = builder.build().into();
+    let url = match meta.api_key.as_deref() {
+        Some(key) if !key.is_empty() => {
+            format!("https://music.youtube.com/youtubei/v1/{endpoint}?key={key}&prettyPrint=false")
+        }
+        _ => format!("https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"),
+    };
+    let mut req = agent
+        .post(&url)
+        .header("Cookie", cookie)
+        .header("Authorization", auth_hdr)
+        .header("Origin", "https://music.youtube.com")
+        .header("Referer", "https://music.youtube.com/")
+        .header("X-Origin", "https://music.youtube.com")
+        .header("X-Goog-AuthUser", &meta.auth_user)
+        .header("X-YouTube-Client-Name", "67")
+        .header("X-YouTube-Client-Version", &meta.client_version)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    if let Some(ref pid) = meta.page_id {
+        req = req.header("X-Goog-PageId", pid);
+    }
+    if let Some(ref vd) = meta.visitor_data {
+        req = req.header("X-Goog-Visitor-Id", vd);
+    }
+    let mut resp = req
+        .send_json(body)
+        .map_err(|e| format!("无法连接 YouTube Music · {e}"))?;
+    let status = resp.status().as_u16();
+    let text = resp.body_mut().read_to_string().unwrap_or_default();
+    let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if !(200..300).contains(&status) {
+        let msg = json
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("请求被拒绝");
+        return Err(format!("YouTube Music 接口错误（HTTP {status}）：{msg}"));
+    }
+    Ok(json)
 }
 
 pub(crate) fn request_hl_authed(
@@ -999,6 +1189,186 @@ pub async fn account_history(app: tauri::AppHandle) -> Result<Vec<Item>, String>
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn collect_playlist_items(node: &Value, out: &mut Vec<Item>, seen: &mut HashSet<String>) {
+    if let Some(obj) = node.as_object() {
+        if obj.contains_key("musicTwoRowItemRenderer") || obj.contains_key("musicResponsiveListItemRenderer") {
+            if let Some(mut item) = card(node) {
+                if item.kind == "playlist" && !item.id.is_empty() {
+                    if item.id.starts_with("PL") || item.id == "LM" {
+                        item.id = format!("VL{}", item.id);
+                    }
+                    if item.id.starts_with("VL") && seen.insert(item.id.clone()) {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+        for value in obj.values() {
+            collect_playlist_items(value, out, seen);
+        }
+    } else if let Some(arr) = node.as_array() {
+        for value in arr {
+            collect_playlist_items(value, out, seen);
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn account_playlists(app: tauri::AppHandle) -> Result<Vec<Item>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let auth = ytm_auth_headers(&app)
+            .ok_or_else(|| "请先登录 YouTube Music 账号以同步歌单".to_string())?;
+        let j = request_hl_authed(
+            "browse",
+            json!({"browseId": "FEmusic_liked_playlists"}),
+            "zh-CN",
+            Some(&auth),
+        )?;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        collect_playlist_items(&j, &mut out, &mut seen);
+        let mut next_token = find_collection_continuation(&j);
+        let mut seen_tokens = HashSet::new();
+        let mut pages = 0usize;
+        while let Some(tok) = next_token.take() {
+            if pages >= 5 || !seen_tokens.insert(tok.clone()) {
+                break;
+            }
+            let Ok(page) = request_hl_authed(
+                "browse",
+                json!({"continuation": tok}),
+                "zh-CN",
+                Some(&auth),
+            ) else {
+                break;
+            };
+            let before = out.len();
+            collect_playlist_items(&page, &mut out, &mut seen);
+            if out.len() == before {
+                break;
+            }
+            next_token = find_collection_continuation(&page);
+            pages += 1;
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn account_playlist_add_song(
+    app: tauri::AppHandle,
+    playlist_id: String,
+    video_id: String,
+) -> Result<(), String> {
+    let vid = video_id.trim().to_owned();
+    if !crate::catalog::valid_id(&vid) {
+        return Err("无效的歌曲 ID".into());
+    }
+    let mut raw_pl = playlist_id.trim();
+    while let Some(rest) = raw_pl.strip_prefix("VL") {
+        raw_pl = rest;
+    }
+    let bare_pl = raw_pl.to_owned();
+    if bare_pl.eq_ignore_ascii_case("LM") {
+        return Err("「赞过的音乐」请直接使用收藏功能".into());
+    }
+    if bare_pl.is_empty()
+        || bare_pl.len() > 160
+        || !bare_pl
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("无效的歌单 ID".into());
+    }
+    let bare_for_ytm = bare_pl.clone();
+    let vid_for_ytm = vid.clone();
+    let ytm_res = tauri::async_runtime::spawn_blocking(move || -> Result<Option<()>, String> {
+        use tauri::Manager;
+        let log_line = |msg: &str| {
+            if let Ok(dir) = app.path().app_local_data_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(dir.join("playlist-add.log"), msg);
+            }
+        };
+        let Some((cookie, auth_hdr, meta)) = ytm_auth_session(&app, true) else {
+            log_line(&format!("no_ytm_auth pl={bare_for_ytm} vid={vid_for_ytm}"));
+            return Ok(None);
+        };
+        let resp = match request_ytm_authed_strict(
+            "browse/edit_playlist",
+            json!({
+                "playlistId": bare_for_ytm,
+                "actions": [{
+                    "action": "ACTION_ADD_VIDEO",
+                    "addedVideoId": vid_for_ytm,
+                    "dedupeOption": "DEDUPE_OPTION_CHECK"
+                }]
+            }),
+            "zh-CN",
+            &cookie,
+            &auth_hdr,
+            &meta,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                log_line(&format!(
+                    "err pl={bare_for_ytm} vid={vid_for_ytm} auth_user={} has_page={} has_key={} err={e}",
+                    meta.auth_user,
+                    meta.page_id.is_some(),
+                    meta.api_key.is_some()
+                ));
+                return Err(e);
+            }
+        };
+        let preview: String = resp.to_string().chars().take(400).collect();
+        log_line(&format!(
+            "ok pl={bare_for_ytm} vid={vid_for_ytm} auth_user={} has_page={} has_key={} resp={preview}",
+            meta.auth_user,
+            meta.page_id.is_some(),
+            meta.api_key.is_some()
+        ));
+        let has_confirm = resp
+            .get("actions")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|a| a.get("confirmDialogAction").is_some()));
+        if has_confirm {
+            return Err("该歌曲已在此歌单中".into());
+        }
+        let added_set_id = resp
+            .pointer("/playlistEditResults/0/playlistEditVideoAddedResultData/setVideoId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let status = resp["status"].as_str().unwrap_or("");
+        if added_set_id.is_some() || status == "STATUS_SUCCEEDED" {
+            Ok(Some(()))
+        } else if status == "STATUS_FAILED" {
+            if let Some(reason) = resp
+                .pointer("/actions/0/addToToastAction/item/notificationActionRenderer/responseText/runs/0/text")
+                .or_else(|| resp.pointer("/actions/0/addToToastAction/item/notificationTextRenderer/text/runs/0/text"))
+                .and_then(Value::as_str)
+            {
+                Err(reason.to_owned())
+            } else {
+                Err("加入歌单失败（该歌曲可能已在歌单中或无编辑权限）".into())
+            }
+        } else if let Some(msg) = resp.pointer("/error/message").and_then(Value::as_str) {
+            Err(format!("加入歌单失败：{msg}"))
+        } else {
+            let short_preview: String = resp.to_string().chars().take(160).collect();
+            Err(format!("加入歌单未确认成功（{status}）：{short_preview}"))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if ytm_res.is_some() {
+        return Ok(());
+    }
+    crate::account::cloud_playlist_add_item(bare_pl, vid).await
 }
 
 #[derive(Serialize)]

@@ -6,9 +6,11 @@
     ArrowDown,
     ArrowUp,
     Ban,
+    ChevronRight,
     Download,
     ExternalLink,
     FolderOpen,
+    FolderPlus,
     Heart,
     Link2,
     ListEnd,
@@ -16,6 +18,7 @@
     Pin,
     Play,
     Radio,
+    RefreshCw,
     Search,
     Shuffle,
     Trash2,
@@ -27,6 +30,7 @@
     request,
     favoriteIds,
     downloadedIds,
+    playlists = [],
     translate: t = (s: string) => s,
     onplay,
     onshuffle,
@@ -34,6 +38,8 @@
     onqueueappend,
     onradio,
     ontogglefavorite,
+    onaddtoplaylist,
+    onsyncplaylists,
     onshortcut,
     ondownload,
     oncopyshare,
@@ -49,6 +55,7 @@
     request: ContextMenuRequest | null;
     favoriteIds: ReadonlySet<string>;
     downloadedIds: ReadonlySet<string>;
+    playlists?: ContextMenuItem[];
     translate?: Translate;
     onplay: (item: ContextMenuItem, collectionTracks?: ContextMenuItem[]) => void;
     onshuffle?: (item: ContextMenuItem, collectionTracks?: ContextMenuItem[]) => void;
@@ -56,6 +63,8 @@
     onqueueappend: (item: ContextMenuItem, collectionTracks?: ContextMenuItem[]) => void;
     onradio: (item: ContextMenuItem) => void;
     ontogglefavorite: (item: ContextMenuItem) => void;
+    onaddtoplaylist?: (item: ContextMenuItem, playlist: ContextMenuItem) => void;
+    onsyncplaylists?: () => void;
     onshortcut?: (item: ContextMenuItem) => void;
     ondownload: (item: ContextMenuItem, collectionTracks?: ContextMenuItem[]) => void;
     oncopyshare: (item: ContextMenuItem, isCollection: boolean) => void;
@@ -72,21 +81,37 @@
   let menuEl = $state<HTMLDivElement>();
   let posX = $state(0);
   let posY = $state(0);
+  let playlistPickerOpen = $state(false);
+  const editablePlaylists = $derived(
+    (playlists ?? []).filter(pl => pl?.id && pl.id !== 'VLLM' && pl.id !== 'LM')
+  );
 
-  $effect(() => {
-    const req = request;
-    if (!req) return;
-    posX = req.x;
-    posY = req.y;
+  function clampMenuPosition(anchorX: number, anchorY: number) {
     void tick().then(() => {
       if (!menuEl) return;
       const rect = menuEl.getBoundingClientRect();
       const pad = 10;
       const maxX = Math.max(pad, window.innerWidth - rect.width - pad);
       const maxY = Math.max(pad, window.innerHeight - rect.height - pad);
-      posX = Math.max(pad, Math.min(req.x, maxX));
-      posY = Math.max(pad, Math.min(req.y, maxY));
+      posX = Math.max(pad, Math.min(anchorX, maxX));
+      posY = Math.max(pad, Math.min(anchorY, maxY));
     });
+  }
+
+  $effect(() => {
+    const req = request;
+    playlistPickerOpen = false;
+    if (!req) return;
+    posX = req.x;
+    posY = req.y;
+    clampMenuPosition(req.x, req.y);
+  });
+
+  $effect(() => {
+    void playlistPickerOpen;
+    void editablePlaylists.length;
+    if (!request) return;
+    clampMenuPosition(posX, posY);
   });
 
   function primaryArtist(detail: string): string {
@@ -97,8 +122,11 @@
   }
 
   function run(fn: () => void) {
-    onclose();
-    fn();
+    try {
+      fn();
+    } finally {
+      onclose();
+    }
   }
 </script>
 
@@ -209,6 +237,46 @@
           <Heart size={15} fill={isFav ? 'currentColor' : 'none'} />
           <span>{t(isFav ? '取消收藏' : '加入收藏')}</span>
         </button>
+        {#if isTrackId && onaddtoplaylist}
+          <button
+            class="ctx-item"
+            role="menuitem"
+            aria-expanded={playlistPickerOpen}
+            onclick={() => (playlistPickerOpen = !playlistPickerOpen)}
+          >
+            <FolderPlus size={15} />
+            <span>{t('将此歌曲加入歌单')}</span>
+            <ChevronRight size={14} class={playlistPickerOpen ? 'ctx-chev open' : 'ctx-chev'} />
+          </button>
+          {#if playlistPickerOpen}
+            <div class="ctx-sublist" role="menu" aria-label={t('选择目标歌单')}>
+              {#if editablePlaylists.length}
+                {#each editablePlaylists as pl (pl.id)}
+                  <button
+                    class="ctx-subitem"
+                    role="menuitem"
+                    title={pl.title}
+                    onclick={() => run(() => onaddtoplaylist?.(item, pl))}
+                  >
+                    <span class="ctx-subart"><Artwork item={pl} /></span>
+                    <span class="ctx-submeta">
+                      <strong>{pl.title}</strong>
+                      {#if pl.detail}<small>{pl.detail}</small>{/if}
+                    </span>
+                  </button>
+                {/each}
+              {:else}
+                <div class="ctx-subempty">{t('暂无账号歌单')}</div>
+              {/if}
+              {#if onsyncplaylists}
+                <button class="ctx-subitem ctx-subsync" role="menuitem" onclick={() => { onsyncplaylists?.(); }}>
+                  <RefreshCw size={13} />
+                  <span>{t('刷新账号歌单')}</span>
+                </button>
+              {/if}
+            </div>
+          {/if}
+        {/if}
         {#if isTrackId}
           <button class="ctx-item" role="menuitem" disabled={isSaved} onclick={() => run(() => ondownload(item))}>
             <Download size={15} /><span>{t(isSaved ? '已下载离线' : '下载歌曲离线听')}</span>
@@ -277,6 +345,8 @@
     position: fixed;
     min-width: 224px;
     max-width: 280px;
+    max-height: calc(100vh - 20px);
+    overflow-y: auto;
     padding: 6px;
     border-radius: 14px;
     background: var(--surface, #1d1c24);
@@ -365,5 +435,80 @@
     width: auto;
     flex: none;
     padding: 8px 10px;
+  }
+  :global(.ctx-chev) {
+    flex: none;
+    color: var(--muted);
+    transition: transform 0.16s ease;
+  }
+  :global(.ctx-chev.open) {
+    transform: rotate(90deg);
+  }
+  .ctx-sublist {
+    margin: 2px 4px 4px 12px;
+    padding: 4px;
+    border-radius: 10px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    max-height: 210px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .ctx-subitem {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 5px 7px;
+    border-radius: 8px;
+    text-align: left;
+    color: var(--ink);
+    font-size: 12.5px;
+  }
+  .ctx-subitem:hover {
+    background: var(--hover);
+  }
+  .ctx-subart {
+    width: 24px;
+    height: 24px;
+    border-radius: 5px;
+    overflow: hidden;
+    flex: none;
+    background: var(--hover);
+  }
+  .ctx-submeta {
+    flex: 1;
+    min-width: 0;
+  }
+  .ctx-submeta strong,
+  .ctx-submeta small {
+    display: block;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ctx-submeta strong {
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .ctx-submeta small {
+    font-size: 10.5px;
+    color: var(--muted);
+  }
+  .ctx-subempty {
+    padding: 7px 8px;
+    font-size: 12px;
+    color: var(--muted);
+    text-align: center;
+  }
+  .ctx-subsync {
+    color: var(--muted);
+    font-size: 12px;
+    justify-content: center;
+    border-top: 1px solid var(--border);
+    margin-top: 2px;
+    padding-top: 6px;
   }
 </style>
