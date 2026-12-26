@@ -8,6 +8,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_dialog::DialogExt;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::{
     Shell::{
         NIF_ICON, NIF_INFO, NIF_TIP, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -15,14 +16,18 @@ use windows_sys::Win32::UI::{
     },
     WindowsAndMessaging::{IDI_APPLICATION, LoadIconW},
 };
+#[cfg(target_os = "windows")]
 use winreg::{
     RegKey,
     enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE},
 };
 
 const TRAY: &str = "ytm-desk-next";
+#[cfg(target_os = "windows")]
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(target_os = "windows")]
 const STARTUP_NAME: &str = "YTM Desk Next";
+#[cfg(target_os = "windows")]
 const NOTIFICATION: u32 = 0x5954_4d44;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -72,6 +77,7 @@ fn data(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
         .map_err(|_| "找不到应用数据目录".into())
 }
 
+#[cfg(target_os = "windows")]
 fn autostart_enabled() -> bool {
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(RUN, KEY_QUERY_VALUE)
@@ -80,6 +86,12 @@ fn autostart_enabled() -> bool {
         .is_some()
 }
 
+#[cfg(not(target_os = "windows"))]
+fn autostart_enabled() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
 fn set_autostart(enabled: bool) -> Result<(), String> {
     let registry = RegKey::predef(HKEY_CURRENT_USER);
     let run = registry
@@ -101,6 +113,11 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
             Err(_) => Err("无法关闭开机启动".into()),
         }
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_autostart(_enabled: bool) -> Result<(), String> {
+    Ok(())
 }
 
 impl DesktopSettings {
@@ -421,6 +438,7 @@ pub(crate) async fn desktop_icon(app: AppHandle, reset: bool) -> Result<bool, St
     .map_err(|_| "图标任务已停止")?
 }
 
+#[cfg(target_os = "windows")]
 fn notification_data(app: &AppHandle) -> Option<NOTIFYICONDATAW> {
     let hwnd = app.get_webview_window("main")?.hwnd().ok()?;
     Some(NOTIFYICONDATAW {
@@ -431,6 +449,7 @@ fn notification_data(app: &AppHandle) -> Option<NOTIFYICONDATAW> {
     })
 }
 
+#[cfg(target_os = "windows")]
 pub(crate) fn remove_notice(app: &AppHandle) {
     if let Some(notice) = notification_data(app) {
         unsafe {
@@ -439,6 +458,10 @@ pub(crate) fn remove_notice(app: &AppHandle) {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn remove_notice(_app: &AppHandle) {}
+
+#[cfg(target_os = "windows")]
 pub(crate) fn notify(app: &AppHandle, title: &str, artist: &str, focused: bool) {
     if !focused
         && app
@@ -479,6 +502,9 @@ pub(crate) fn notify(app: &AppHandle, title: &str, artist: &str, focused: bool) 
         }
     }
 }
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn notify(_app: &AppHandle, _title: &str, _artist: &str, _focused: bool) {}
 
 #[tauri::command]
 pub(crate) fn wallpaper_palette(app: AppHandle) -> Result<Option<String>, String> {

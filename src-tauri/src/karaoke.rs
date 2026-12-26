@@ -6,7 +6,6 @@ use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     fs,
     io::{BufReader, Read, Write},
-    os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
@@ -536,8 +535,8 @@ fn ensure_onnxruntime_env(app: &AppHandle) -> Result<OrtRuntime, String> {
                     "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/1.20.1",
                     &pkg,
                 )?;
-                let status = std::process::Command::new("powershell.exe")
-                    .creation_flags(0x08000000)
+                let mut ps_cmd = std::process::Command::new("powershell.exe");
+                let status = crate::hide_console_window(&mut ps_cmd)
                     .args([
                         "-NoProfile",
                         "-Command",
@@ -614,8 +613,8 @@ fn ensure_onnxruntime_env(app: &AppHandle) -> Result<OrtRuntime, String> {
 
 fn transcode_to_wav_fallback(app: &AppHandle, input: &Path, out_wav: &Path) -> Result<(), String> {
     // 1. Try ffmpeg if available on PATH / next to executable
-    let ff_status = std::process::Command::new("ffmpeg")
-        .creation_flags(0x08000000)
+    let mut ff_cmd = std::process::Command::new("ffmpeg");
+    let ff_status = crate::hide_console_window(&mut ff_cmd)
         .args(["-v", "error", "-y", "-i"])
         .arg(input)
         .args(["-vn", "-ac", "2", "-ar", "44100", "-f", "wav"])
@@ -978,21 +977,40 @@ fn separate_with_onnx(
             }
         }
 
-        let create_session: unsafe extern "system" fn(
-            *const c_void,
-            *const u16,
-            *const c_void,
-            *mut *mut c_void,
-        ) -> *mut c_void = rt.fn_ptr(7);
-        let wide_path: Vec<u16> = model_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        rt.check_status(
-            create_session(rt.env, wide_path.as_ptr(), guard.opts, &mut guard.session),
-            "加载 ONNX 模型失败",
-        )?;
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let create_session: unsafe extern "system" fn(
+                *const c_void,
+                *const u16,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> *mut c_void = rt.fn_ptr(7);
+            let wide_path: Vec<u16> = model_path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            rt.check_status(
+                create_session(rt.env, wide_path.as_ptr(), guard.opts, &mut guard.session),
+                "加载 ONNX 模型失败",
+            )?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let create_session: unsafe extern "system" fn(
+                *const c_void,
+                *const c_char,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> *mut c_void = rt.fn_ptr(7);
+            let c_path = CString::new(model_path.to_string_lossy().as_bytes())
+                .map_err(|_| "ONNX 模型路径无效".to_string())?;
+            rt.check_status(
+                create_session(rt.env, c_path.as_ptr(), guard.opts, &mut guard.session),
+                "加载 ONNX 模型失败",
+            )?;
+        }
 
         let get_alloc: unsafe extern "system" fn(*mut *mut c_void) -> *mut c_void = rt.fn_ptr(78);
         rt.check_status(get_alloc(&mut guard.allocator), "获取分配器失败")?;

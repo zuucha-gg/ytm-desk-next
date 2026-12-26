@@ -5,7 +5,6 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
-    os::windows::process::CommandExt,
     process::{Child, ChildStdin, Stdio},
     sync::{
         Arc, Mutex,
@@ -290,7 +289,7 @@ fn ensure_lt(
         .map_err(|e| format!("共同收听运行库自动安装失败：{e}"))?;
 
     let mut cmd = std::process::Command::new(&node_bin);
-    cmd.creation_flags(0x08000000)
+    crate::hide_console_window(&mut cmd)
         .arg(&script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

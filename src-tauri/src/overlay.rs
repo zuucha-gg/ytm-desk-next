@@ -989,6 +989,7 @@ pub(crate) fn spawn_hotkeys(app: AppHandle) {
             }
         });
     }
+    #[cfg(target_os = "windows")]
     std::thread::spawn(move || {
         use windows_sys::Win32::UI::{
             Input::KeyboardAndMouse::{

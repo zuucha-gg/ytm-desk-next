@@ -1,13 +1,11 @@
 use serde::Serialize;
 use std::io::Write;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 const FALLBACK_NODE_VERSION: &str = "v22.14.0";
 
 fn node_install_lock() -> &'static Mutex<()> {
@@ -30,6 +28,7 @@ pub struct RuntimeStatus {
     pub yt_dlp_available: bool,
 }
 
+#[cfg(target_os = "windows")]
 pub fn has_vc_redist_x64() -> bool {
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
@@ -54,6 +53,11 @@ pub fn has_vc_redist_x64() -> bool {
         }
     }
     false
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn has_vc_redist_x64() -> bool {
+    true
 }
 
 fn portable_node_path(app: &AppHandle) -> PathBuf {
@@ -97,8 +101,8 @@ pub fn resolve_node_exe(app: &AppHandle) -> Option<PathBuf> {
         }
     }
 
-    if let Ok(out) = Command::new("where.exe")
-        .creation_flags(CREATE_NO_WINDOW)
+    let mut where_cmd = Command::new("where.exe");
+    if let Ok(out) = crate::hide_console_window(&mut where_cmd)
         .arg("node.exe")
         .output()
     {
@@ -213,8 +217,8 @@ pub fn ensure_node_exe(app: &AppHandle) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
 
     // Try built-in Windows tar.exe first (fast, extracts only node.exe), fallback to PowerShell Expand-Archive
-    let tar_ok = Command::new("tar.exe")
-        .creation_flags(CREATE_NO_WINDOW)
+    let mut tar_cmd = Command::new("tar.exe");
+    let tar_ok = crate::hide_console_window(&mut tar_cmd)
         .args([
             "-xf",
             &zip_path.to_string_lossy(),
@@ -228,14 +232,14 @@ pub fn ensure_node_exe(app: &AppHandle) -> Result<PathBuf, String> {
 
     let extracted = extract_dir.join(format!("node-{version}-win-x64")).join("node.exe");
     if !tar_ok || !extracted.is_file() {
-        let ps_cmd = format!(
+        let ps_cmd_str = format!(
             "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
             zip_path.to_string_lossy().replace('\'', "''"),
             extract_dir.to_string_lossy().replace('\'', "''"),
         );
-        let ps_ok = Command::new("powershell.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
+        let mut ps_cmd = Command::new("powershell.exe");
+        let ps_ok = crate::hide_console_window(&mut ps_cmd)
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd_str])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);

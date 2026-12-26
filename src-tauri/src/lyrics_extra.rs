@@ -153,21 +153,18 @@ fn load_config(app: &AppHandle) -> AiConfig {
 }
 
 fn save_api_key(key: Option<&str>) -> Result<(), String> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).map_err(|e| e.to_string())?;
     match key {
-        Some(val) if !val.trim().is_empty() => entry.set_password(val.trim()).map_err(|e| e.to_string()),
-        _ => match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(e.to_string()),
-        },
+        Some(val) if !val.trim().is_empty() => {
+            crate::secret_store::set(KEYRING_SERVICE, KEYRING_USER, val.trim())
+        }
+        _ => crate::secret_store::delete(KEYRING_SERVICE, KEYRING_USER),
     }
 }
 
 fn load_api_key() -> Option<String> {
-    keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
-        .ok()?
-        .get_password()
+    crate::secret_store::get(KEYRING_SERVICE, KEYRING_USER)
         .ok()
+        .flatten()
         .filter(|s| !s.trim().is_empty())
 }
 
@@ -1915,8 +1912,9 @@ fn jwt_expiry_ms(token: &str) -> u64 {
 }
 
 pub(crate) fn load_valid_better_jwt() -> Option<String> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_BETTER_JWT).ok()?;
-    let token = entry.get_password().ok()?;
+    let token = crate::secret_store::get(KEYRING_SERVICE, KEYRING_BETTER_JWT)
+        .ok()
+        .flatten()?;
     let trimmed = token.trim();
     if trimmed.is_empty() || trimmed.len() > 4096 {
         return None;
@@ -1928,9 +1926,7 @@ pub(crate) fn load_valid_better_jwt() -> Option<String> {
 }
 
 pub(crate) fn clear_better_jwt() {
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_BETTER_JWT) {
-        let _ = entry.delete_credential();
-    }
+    let _ = crate::secret_store::delete(KEYRING_SERVICE, KEYRING_BETTER_JWT);
 }
 
 fn save_better_jwt(jwt: &str) -> Result<u64, String> {
@@ -1939,8 +1935,7 @@ fn save_better_jwt(jwt: &str) -> Result<u64, String> {
     if trimmed.len() < 16 || trimmed.len() > 4096 || exp <= now_ms() + 60_000 {
         return Err("Better Lyrics 未返回有效授权令牌".into());
     }
-    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_BETTER_JWT).map_err(|e| e.to_string())?;
-    entry.set_password(trimmed).map_err(|e| e.to_string())?;
+    crate::secret_store::set(KEYRING_SERVICE, KEYRING_BETTER_JWT, trimmed)?;
     Ok(exp)
 }
 

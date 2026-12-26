@@ -1,12 +1,14 @@
 use crate::playback::{Command, Playback};
 use serde::{Deserialize, Serialize};
+use std::{path::PathBuf, sync::Mutex};
+#[cfg(target_os = "windows")]
 use std::{
-    path::PathBuf,
     ptr::null_mut,
-    sync::{Mutex, mpsc},
+    sync::mpsc,
     thread::{self, JoinHandle},
 };
 use tauri::{AppHandle, Manager, State};
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     System::Threading::GetCurrentThreadId,
     UI::{
@@ -21,6 +23,7 @@ use windows_sys::Win32::{
     },
 };
 
+#[cfg(target_os = "windows")]
 const ACTIONS: [&str; 7] = [
     "播放／暂停",
     "下一首",
@@ -49,6 +52,7 @@ impl Binding {
         }
     }
 
+    #[cfg(target_os = "windows")]
     fn native(&self) -> Result<(u32, u32), String> {
         let key = match self.code.as_str() {
             "Space" => Some(VK_SPACE),
@@ -91,6 +95,52 @@ impl Binding {
             modifiers |= MOD_SHIFT;
         }
         Ok((modifiers, u32::from(key)))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn native(&self) -> Result<(u32, u32), String> {
+        let key: Option<u32> = match self.code.as_str() {
+            "Space" => Some(0x20),
+            "ArrowLeft" => Some(0x25),
+            "ArrowUp" => Some(0x26),
+            "ArrowRight" => Some(0x27),
+            "ArrowDown" => Some(0x28),
+            "PageUp" => Some(0x21),
+            "PageDown" => Some(0x22),
+            "Home" => Some(0x24),
+            "End" => Some(0x23),
+            code if code.starts_with("Key")
+                && code.len() == 4
+                && code.as_bytes()[3].is_ascii_uppercase() =>
+            {
+                Some(u32::from(code.as_bytes()[3]))
+            }
+            code if code.starts_with("Digit")
+                && code.len() == 6
+                && code.as_bytes()[5].is_ascii_digit() =>
+            {
+                Some(u32::from(code.as_bytes()[5]))
+            }
+            code => code
+                .strip_prefix('F')
+                .and_then(|index| index.parse::<u32>().ok())
+                .filter(|index| (1..=11).contains(index))
+                .map(|index| 0x70 + index - 1),
+        };
+        let key = key
+            .filter(|_| self.ctrl || self.alt)
+            .ok_or("请选择含 Ctrl 或 Alt 的字母、数字、方向键、翻页键(PageUp/PageDown)、Home/End、空格或 F1–F11 组合。")?;
+        let mut modifiers = 0u32;
+        if self.ctrl {
+            modifiers |= 1;
+        }
+        if self.alt {
+            modifiers |= 2;
+        }
+        if self.shift {
+            modifiers |= 4;
+        }
+        Ok((modifiers, key))
     }
 }
 
@@ -156,11 +206,16 @@ pub(crate) struct Status {
     error: Option<String>,
 }
 
+#[cfg(target_os = "windows")]
 struct Worker {
     thread_id: u32,
     handle: JoinHandle<()>,
 }
 
+#[cfg(not(target_os = "windows"))]
+struct Worker;
+
+#[cfg(target_os = "windows")]
 impl Worker {
     fn start(playback: Playback, keys: [Option<(u32, u32)>; 7]) -> Result<Self, String> {
         let (ready, status) = mpsc::sync_channel(1);
@@ -183,6 +238,16 @@ impl Worker {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
+impl Worker {
+    fn start(_playback: Playback, _keys: [Option<(u32, u32)>; 7]) -> Result<Self, String> {
+        Ok(Self)
+    }
+
+    fn stop(self) {}
+}
+
+#[cfg(target_os = "windows")]
 fn run(
     playback: Playback,
     keys: [Option<(u32, u32)>; 7],
@@ -227,6 +292,7 @@ fn run(
     unregister(&registered_ids);
 }
 
+#[cfg(target_os = "windows")]
 fn unregister(ids: &[i32]) {
     for &id in ids {
         unsafe {

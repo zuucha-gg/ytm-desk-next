@@ -1,12 +1,16 @@
 //! Move the adjustment window independently of WebView2's input and paint rate.
 use super::*;
+#[cfg(target_os = "windows")]
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Weak,
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
+#[cfg(not(target_os = "windows"))]
+use std::sync::{Arc, Weak};
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::{
     Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
     WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON},
@@ -64,6 +68,7 @@ fn finish(app: &AppHandle, win: &tauri::WebviewWindow) -> Value {
     vp
 }
 
+#[cfg(target_os = "windows")]
 fn start_tracking(win: tauri::WebviewWindow, session: Weak<()>, initial: (i32, i32)) -> bool {
     let key = unsafe {
         if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
@@ -113,6 +118,11 @@ fn start_tracking(win: tauri::WebviewWindow, session: Weak<()>, initial: (i32, i
             }
         })
         .is_ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn start_tracking(_win: tauri::WebviewWindow, _session: Weak<()>, _initial: (i32, i32)) -> bool {
+    false
 }
 
 pub(super) fn handle(

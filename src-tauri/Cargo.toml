@@ -29,7 +29,6 @@ md5 = "0.8"
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 open = "5"
-keyring = { version = "3", features = ["windows-native"] }
 tempfile = "3"
 tauri = { version = "2", features = ["tray-icon", "image-png", "custom-protocol"] }
 tauri-plugin-dialog = "2"
@@ -37,11 +36,14 @@ rodio = { version = "0.21.1", default-features = false, features = ["playback", 
 symphonia = { version = "0.5.5", default-features = false }
 serde = { version = "1", features = ["derive"] }
 discord-rich-presence = "=1.1.0"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
-winreg = "0.56"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 libloading = "0.8"
 rustfft = "6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
+winreg = "0.56"
 webview2-com = "0.39"
 windows-core = "0.62"
 

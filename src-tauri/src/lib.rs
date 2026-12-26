@@ -31,6 +31,7 @@ mod power_save;
 mod resume;
 mod runtime_deps;
 mod scrobble;
+mod secret_store;
 mod settings_tools;
 mod update_verify;
 mod single_instance;
@@ -41,6 +42,16 @@ mod windows_media;
 use playback::{Command, Playback, Snapshot};
 use std::path::PathBuf;
 use tauri::State;
+
+#[inline]
+pub(crate) fn hide_console_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
 
 #[tauri::command]
 async fn playback_state(

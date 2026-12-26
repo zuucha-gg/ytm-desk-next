@@ -3,7 +3,6 @@ use std::{
     collections::HashMap,
     fs,
     io::Read,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
@@ -462,8 +461,7 @@ pub(crate) fn decode_with_qjs(
     fs::write(&runner_path, runner_code).ok()?;
 
     let mut command = std::process::Command::new(qjs);
-    command
-        .creation_flags(0x08000000)
+    crate::hide_console_window(&mut command)
         .args(["--memory-limit", "196608", "--stack-size", "8192", "-I"])
         .arg(&player_js)
         .arg(&runner_path)

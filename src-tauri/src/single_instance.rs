@@ -3,24 +3,30 @@ use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
-    ptr::null,
     time::Duration,
 };
 use tauri::AppHandle;
+
+#[cfg(target_os = "windows")]
+use std::ptr::null;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
     System::Threading::CreateMutexW,
 };
 
+#[cfg(target_os = "windows")]
 const MUTEX_NAME: &str = "Local\\YTMDeskNext_SingleInstance_v1";
 
 pub(crate) struct InstanceGuard {
+    #[cfg(target_os = "windows")]
     handle: HANDLE,
 }
 
 impl Drop for InstanceGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(port_file_path());
+        #[cfg(target_os = "windows")]
         if !self.handle.is_null() {
             unsafe {
                 CloseHandle(self.handle);
@@ -33,6 +39,7 @@ fn port_file_path() -> PathBuf {
     std::env::temp_dir().join("ytm-desk-next.instance")
 }
 
+#[cfg(target_os = "windows")]
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -62,8 +69,9 @@ fn notify_existing_instance() -> bool {
     true
 }
 
-/// Acquires the Windows per-user single-instance mutex.
+/// Acquires the single-instance guard.
 /// Returns `None` if another instance is already running (after waking it up).
+#[cfg(target_os = "windows")]
 pub(crate) fn acquire_or_focus() -> Option<InstanceGuard> {
     let wide = to_wide(MUTEX_NAME);
     let handle = unsafe { CreateMutexW(null(), 0, wide.as_ptr()) };
@@ -83,6 +91,14 @@ pub(crate) fn acquire_or_focus() -> Option<InstanceGuard> {
         return None;
     }
     Some(InstanceGuard { handle })
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn acquire_or_focus() -> Option<InstanceGuard> {
+    if notify_existing_instance() {
+        return None;
+    }
+    Some(InstanceGuard {})
 }
 
 pub(crate) fn spawn_wake_listener(app: AppHandle) {

@@ -8,7 +8,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use std::{os::windows::process::CommandExt, path::PathBuf};
+use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, Serialize)]
@@ -493,8 +493,7 @@ fn run_ytdlp_with_timeout(
 
 fn resolve_url(tools: &std::path::Path, id: &str) -> Option<String> {
     let mut command = std::process::Command::new(tools.join("yt-dlp.exe"));
-    command
-        .creation_flags(0x08000000)
+    crate::hide_console_window(&mut command)
         .args([
             "--ignore-config",
             "--no-playlist",
@@ -699,8 +698,7 @@ fn prepare_song(
         // A refreshed URL must never resume bytes from the rejected transfer.
         let staging = tempfile::tempdir_in(&cache.directory).map_err(|e| e.to_string())?;
         let mut command = std::process::Command::new(tools.join("yt-dlp.exe"));
-        command
-            .creation_flags(0x08000000)
+        crate::hide_console_window(&mut command)
             .current_dir(staging.path())
             .args([
                 "--ignore-config",

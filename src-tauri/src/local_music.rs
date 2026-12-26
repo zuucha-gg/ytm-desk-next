@@ -46,6 +46,7 @@ pub(crate) async fn scan_local_music(roots: Vec<PathBuf>) -> Result<Scan, String
 }
 
 fn scan(roots: Vec<PathBuf>) -> Scan {
+    #[cfg(target_os = "windows")]
     use std::os::windows::fs::MetadataExt;
     let mut result = Scan {
         tracks: Vec::new(),
@@ -81,7 +82,12 @@ fn scan(roots: Vec<PathBuf>) -> Scan {
                 continue;
             };
             // Skip symbolic links and junctions when walking a chosen directory.
+            #[cfg(target_os = "windows")]
             if metadata.file_attributes() & 0x400 != 0 {
+                continue;
+            }
+            #[cfg(not(target_os = "windows"))]
+            if child.file_type().is_ok_and(|t| t.is_symlink()) {
                 continue;
             }
             let path = child.path();

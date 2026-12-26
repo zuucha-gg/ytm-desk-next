@@ -1,5 +1,8 @@
+#[cfg(target_os = "windows")]
 use libloading::Library;
+#[cfg(target_os = "windows")]
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "windows")]
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -8,8 +11,12 @@ use tauri::{AppHandle, Emitter, Manager};
 static BG_MODE: AtomicBool = AtomicBool::new(false);
 static BG_GEN: AtomicU64 = AtomicU64::new(0);
 
-#[repr(C)]
-struct ProcessEntry32W {
+#[cfg(target_os = "windows")]
+mod win_power {
+    use super::*;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
     dw_size: u32,
     cnt_usage: u32,
     th32_process_id: u32,
@@ -115,7 +122,7 @@ fn find_descendant_webview_pids(root_pid: u32) -> Vec<u32> {
     webview_pids
 }
 
-fn set_webview_eco_qos(enable: bool) {
+pub(super) fn set_webview_eco_qos_impl(enable: bool) {
     let pids = find_descendant_webview_pids(std::process::id());
     if pids.is_empty() {
         return;
@@ -168,7 +175,7 @@ fn set_webview_eco_qos(enable: bool) {
     }
 }
 
-fn trim_working_sets() {
+pub(super) fn trim_working_sets_impl() {
     let webview_pids = find_descendant_webview_pids(std::process::id());
     unsafe {
         let Ok(k32) = Library::new("kernel32.dll") else {
@@ -214,7 +221,25 @@ fn trim_working_sets() {
         }
     }
 }
+} // mod win_power
 
+#[cfg(target_os = "windows")]
+fn set_webview_eco_qos(enable: bool) {
+    win_power::set_webview_eco_qos_impl(enable);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_webview_eco_qos(_enable: bool) {}
+
+#[cfg(target_os = "windows")]
+fn trim_working_sets() {
+    win_power::trim_working_sets_impl();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn trim_working_sets() {}
+
+#[cfg(target_os = "windows")]
 fn set_webview_low_memory(window: &tauri::WebviewWindow, background: bool, hide_controller: bool) {
     let _ = window.with_webview(move |wv| {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -241,6 +266,9 @@ fn set_webview_low_memory(window: &tauri::WebviewWindow, background: bool, hide_
         }
     });
 }
+
+#[cfg(not(target_os = "windows"))]
+fn set_webview_low_memory(_window: &tauri::WebviewWindow, _background: bool, _hide_controller: bool) {}
 
 fn has_visible_floating_widgets(app: &AppHandle) -> bool {
     let overlay_visible = app

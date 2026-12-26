@@ -1,5 +1,4 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use keyring::{Entry, Error};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -197,27 +196,17 @@ pub struct Status {
     connected: bool,
 }
 
-fn vault(name: &str) -> Result<Entry, String> {
-    Entry::new("app.ytmdesk.desktop.next.google", name)
-        .map_err(|_| "无法打开 Windows 凭据管理器".into())
-}
 fn read(name: &str) -> Result<Option<String>, String> {
-    match vault(name)?.get_password() {
-        Ok(v) => Ok(Some(v)),
-        Err(Error::NoEntry) => Ok(None),
-        Err(_) => Err("无法读取 Windows 凭据".into()),
-    }
+    crate::secret_store::get("app.ytmdesk.desktop.next.google", name)
+        .map_err(|_| "无法读取本机凭据".into())
 }
 fn remove(name: &str) -> Result<(), String> {
-    match vault(name)?.delete_credential() {
-        Ok(()) | Err(Error::NoEntry) => Ok(()),
-        Err(_) => Err("无法清除本机授权".into()),
-    }
+    crate::secret_store::delete("app.ytmdesk.desktop.next.google", name)
+        .map_err(|_| "无法清除本机授权".into())
 }
 fn store(name: &str, v: &str) -> Result<(), String> {
-    vault(name)?
-        .set_password(v)
-        .map_err(|_| "Windows 凭据保存失败".into())
+    crate::secret_store::set("app.ytmdesk.desktop.next.google", name, v)
+        .map_err(|_| "本机凭据保存失败".into())
 }
 #[tauri::command]
 pub async fn google_status() -> Result<Status, String> {

@@ -1082,6 +1082,7 @@ impl DiskLinks {
     }
 }
 
+#[cfg(target_os = "windows")]
 pub(crate) fn crypt(bytes: &mut [u8], encrypt: bool) -> Option<Vec<u8>> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{
@@ -1118,4 +1119,9 @@ pub(crate) fn crypt(bytes: &mut [u8], encrypt: bool) -> Option<Vec<u8>> {
         LocalFree(output.pbData.cast());
         Some(data)
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn crypt(bytes: &mut [u8], _encrypt: bool) -> Option<Vec<u8>> {
+    Some(bytes.to_vec())
 }
