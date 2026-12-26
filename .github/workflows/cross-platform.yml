@@ -148,8 +148,9 @@ jobs:
             TAG="$REF_NAME"
           fi
           echo "Attaching artifacts to release: $TAG"
-          ls -lh release-artifacts/
+          mapfile -t FILES < <(find release-artifacts -type f \( -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' \) | sort)
+          ls -lh "${FILES[@]}"
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
           fi
-          gh release upload "$TAG" release-artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" "${FILES[@]}" --repo "$GITHUB_REPOSITORY" --clobber
