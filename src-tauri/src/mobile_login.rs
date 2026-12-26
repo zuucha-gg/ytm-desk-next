@@ -389,6 +389,11 @@ pub async fn mobile_logout(app: AppHandle) -> Result<(), String> {
             let _ = std::fs::remove_dir_all(dir.join("music-account"));
             let _ = std::fs::remove_file(dir.join("account-profile.json"));
         }
+        let _ = crate::offline::update_snapshot_blocking(&app, |snap| {
+            snap.home_shelves.clear();
+            snap.playlists.clear();
+            snap.playlist_tracks.clear();
+        });
         crate::discovery::clear_auth_cache();
         crate::potoken::clear_session(&app);
         let _ = app.emit(

@@ -539,7 +539,42 @@
     }
   }
 
-  let accountRetryDone = false;
+  let accountLoggedOut = false;
+
+  function resetAccountFeedState(clearLibrary: boolean) {
+    accountShelves = [];
+    extraMixes = [];
+    fullMixes = [];
+    extraFeatured = [];
+    extraAlbums = [];
+    extraRecShelves = [];
+    releases = [];
+    fullReleases = [];
+    playlistSeedTracks = [];
+    peekedLibraryId = '';
+    dailyRadioTracks = [];
+    lastDailySig = '';
+    dailyOffset = 0;
+    communityCards = [];
+    lastCommunityQuery = '';
+    communityPreviews = {};
+    communityStarted.clear();
+    preferAccount = false;
+    showGuest = false;
+    homeStatus = '';
+    if (clearLibrary) {
+      library = [];
+      snapshotTracks = {};
+    }
+    try {
+      localStorage.removeItem('account-home-enabled');
+    } catch {}
+    if (isTauri()) {
+      const snapshot = clearLibrary ? { homeShelves: [], playlists: [] } : { homeShelves: [] };
+      void invoke('save_offline_library_snapshot', { snapshot }).catch(() => {});
+    }
+  }
+
   async function refreshAccount() {
     if (isOffline) {
       homeStatus = '';
@@ -558,6 +593,7 @@
       const shelves = await invoke<Shelf[]>('account_home');
       if (id === requestId) {
         if (shelves.length) {
+          accountLoggedOut = false;
           accountShelves = shelves;
           preferAccount = true;
           if (!isWeakNetwork) void supplements(id, shelves);
@@ -567,13 +603,21 @@
           try {
             localStorage.setItem('account-home-enabled', '1');
           } catch {}
-        } else if (!accountRetryDone && !accountShelves.length) {
-          accountRetryDone = true;
-          setTimeout(() => {
-            if (!accountShelves.length && !refreshing && !isOffline) void refreshAccount();
-          }, 3000);
+          homeStatus = '';
+        } else {
+          // account_home returns [] (no error) only when no embedded YouTube Music account session exists.
+          const hadAccountView = preferAccount || accountShelves.length > 0;
+          accountLoggedOut = true;
+          let hasBrowserLists = false;
+          try {
+            const raw = JSON.parse(localStorage.getItem('browser-library:lists') ?? '[]');
+            hasBrowserLists = Array.isArray(raw) && raw.length > 0;
+          } catch {}
+          resetAccountFeedState(!hasBrowserLists);
+          if (hadAccountView || (!nativeHome.length && !nativeExplore.length)) {
+            void reloadGuestShelves();
+          }
         }
-        homeStatus = shelves.length || accountShelves.length || !preferAccount ? '' : '账号推荐暂未加载。请检查应用内登录状态。';
       }
     } catch (e) {
       if (id === requestId) {
@@ -621,6 +665,15 @@
     extraRecShelves = [];
     releases = [];
     fullReleases = [];
+    playlistSeedTracks = [];
+    peekedLibraryId = '';
+    dailyRadioTracks = [];
+    lastDailySig = '';
+    dailyOffset = 0;
+    communityCards = [];
+    lastCommunityQuery = '';
+    communityPreviews = {};
+    communityStarted.clear();
     mixesViewOpen = false;
     releasesViewOpen = false;
     expanded = '';
@@ -631,6 +684,7 @@
     requestId++;
     homeStatus = '';
     if (embedded) {
+      accountLoggedOut = false;
       preferAccount = true;
       showGuest = false;
       try {
@@ -638,15 +692,8 @@
       } catch {}
       void refreshAccount();
     } else if (rows.length === 0) {
-      preferAccount = false;
-      showGuest = true;
-      snapshotTracks = {};
-      try {
-        localStorage.removeItem('account-home-enabled');
-      } catch {}
-      if (isTauri()) {
-        void invoke('save_offline_library_snapshot', { snapshot: { homeShelves: [], playlists: [] } }).catch(() => {});
-      }
+      accountLoggedOut = true;
+      resetAccountFeedState(true);
       void reloadGuestShelves();
     }
   }
@@ -933,22 +980,23 @@
       }));
     } catch {}
     try {
-      preferAccount = localStorage.getItem('account-home-enabled') === '1' || library.length > 0;
+      preferAccount = localStorage.getItem('account-home-enabled') === '1';
     } catch {}
     if (isTauri()) {
       void invoke<OfflineSnapshot>('load_offline_library_snapshot')
         .then(snap => {
+          if (accountLoggedOut) return;
           if (snap?.playlistTracks && typeof snap.playlistTracks === 'object') {
             snapshotTracks = snap.playlistTracks;
           }
-          if (!library.length && Array.isArray(snap?.playlists) && snap.playlists.length) {
+          if (!library.length && (preferAccount || isOffline) && Array.isArray(snap?.playlists) && snap.playlists.length) {
             library = snap.playlists.map(c => ({
               ...c,
               kind: 'playlist',
               id: c.id.startsWith('VL') ? c.id : 'VL' + c.id,
             }));
           }
-          if (!accountShelves.length && Array.isArray(snap?.homeShelves) && snap.homeShelves.length) {
+          if (!accountShelves.length && (preferAccount || isOffline) && Array.isArray(snap?.homeShelves) && snap.homeShelves.length) {
             accountShelves = snap.homeShelves;
           }
         })

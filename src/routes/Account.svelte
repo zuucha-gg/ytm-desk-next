@@ -311,9 +311,12 @@
       filterText = '';
       alias = '';
       try {
+        localStorage.removeItem('account-home-enabled');
         for (let i = localStorage.length - 1; i >= 0; i -= 1) {
           const k = localStorage.key(i);
-          if (k && k.startsWith('browser-library:')) localStorage.removeItem(k);
+          if (k && (k.startsWith('browser-library:') || k.startsWith('browser-library-v3:'))) {
+            localStorage.removeItem(k);
+          }
         }
       } catch {}
       onprofile?.({ name: '', avatar: '' });

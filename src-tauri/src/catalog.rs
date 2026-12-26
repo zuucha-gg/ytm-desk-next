@@ -880,7 +880,9 @@ fn save_resolved_audio(url: &str, path: &std::path::Path) -> Option<()> {
             else {
                 continue;
             };
-            if mime != "audio/mp4" {
+            if !mime.eq_ignore_ascii_case("audio/mp4")
+                && !mime.eq_ignore_ascii_case("application/octet-stream")
+            {
                 continue;
             }
             let (total_len, expected_bytes) = if status == 206 {
@@ -912,33 +914,49 @@ fn save_resolved_audio(url: &str, path: &std::path::Path) -> Option<()> {
                 {
                     continue;
                 }
-                (total, r_end - r_start + 1)
+                (total, Some(r_end - r_start + 1))
             } else if status == 200 && first == 0 {
-                let Some(total) = resp
+                let declared = resp
                     .headers()
                     .get("content-length")
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
-                else {
-                    continue;
-                };
-                if !(12..=MAX_AUDIO_BYTES).contains(&total) {
-                    continue;
+                    .and_then(|s| s.parse::<u64>().ok());
+                if let Some(total) = declared {
+                    if !(12..=MAX_AUDIO_BYTES).contains(&total) {
+                        continue;
+                    }
+                    (total, Some(total))
+                } else {
+                    (0, None)
                 }
-                (total, total)
             } else {
                 continue;
             };
-            let mut buf = Vec::with_capacity((expected_bytes as usize).min(CHUNK_SIZE as usize));
-            if resp
-                .body_mut()
-                .as_reader()
-                .take(expected_bytes + 1)
-                .read_to_end(&mut buf)
-                .is_ok()
-                && buf.len() as u64 == expected_bytes
-            {
-                return Some((total_len, buf));
+            if let Some(expected) = expected_bytes {
+                let mut buf = Vec::with_capacity((expected as usize).min(CHUNK_SIZE as usize));
+                if resp
+                    .body_mut()
+                    .as_reader()
+                    .take(expected + 1)
+                    .read_to_end(&mut buf)
+                    .is_ok()
+                    && buf.len() as u64 == expected
+                {
+                    return Some((total_len, buf));
+                }
+            } else {
+                let mut buf = Vec::new();
+                if resp
+                    .body_mut()
+                    .as_reader()
+                    .take(MAX_AUDIO_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .is_ok()
+                    && (12..=MAX_AUDIO_BYTES).contains(&(buf.len() as u64))
+                {
+                    let actual_len = buf.len() as u64;
+                    return Some((actual_len, buf));
+                }
             }
         }
         None
@@ -1332,24 +1350,24 @@ fn prepare_playback(
     }
     let helper = audio_host(app);
     let mpv = preferred_mpv(app);
-    let stream = (helper.is_some() || mpv.is_some())
-        .then(|| resolved_audio(app, id))
-        .flatten();
-    if let Some(resolved) = &stream {
-        if reuse_resident_mpv && mpv.is_some() {
-            // Stream URL is now hot in OnlineCache.resolved; let playback::open_track
-            // hot-swap inside the resident YtmMpv.exe with zero process spawn!
-            return Ok(None);
-        }
-        if let Ok(session) =
-            open_online_session(app, mpv.as_deref(), helper.as_deref(), id, resolved, 0.0, false)
-        {
-            if !resolved.is_hls {
-                remember_audio(app, id, &resolved.url);
+    let stream = resolved_audio(app, id);
+    if helper.is_some() || mpv.is_some() {
+        if let Some(resolved) = &stream {
+            if reuse_resident_mpv && mpv.is_some() {
+                // Stream URL is now hot in OnlineCache.resolved; let playback::open_track
+                // hot-swap inside the resident YtmMpv.exe with zero process spawn!
+                return Ok(None);
             }
-            return Ok(Some(session));
+            if let Ok(session) =
+                open_online_session(app, mpv.as_deref(), helper.as_deref(), id, resolved, 0.0, false)
+            {
+                if !resolved.is_hls {
+                    remember_audio(app, id, &resolved.url);
+                }
+                return Ok(Some(session));
+            }
+            clear_resolved_audio(app, id);
         }
-        clear_resolved_audio(app, id);
     }
     let direct_url = stream
         .as_ref()
