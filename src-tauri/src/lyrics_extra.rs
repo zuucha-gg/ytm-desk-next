@@ -1,10 +1,12 @@
 use crate::{
     catalog::Song,
     lyrics::{
-        Version, better_lyrics, clean_song_artist, clean_song_title, load_disk_enriched,
-        load_source_choice, lrclib, map_source_key_to_version_id, native_lyrics, parse_ttml,
-        perform_electron_migration, save_disk_enriched, save_source_choice, text_similarity,
-        unison_lyrics, unison_lyrics_by_id,
+        Version, amll_fetch_by_file, amll_lyrics, amll_search_candidates, better_lyrics,
+        clean_song_artist, clean_song_title, kugou_fetch_krc_by_id, kugou_lyrics,
+        kugou_search_candidates, load_disk_enriched, load_source_choice, lrclib,
+        map_source_key_to_version_id, native_lyrics, parse_ttml, perform_electron_migration,
+        save_disk_enriched, save_source_choice, text_similarity, unison_lyrics,
+        unison_lyrics_by_id,
     },
     playback::{Lyric, finalize_line_word_ends, parse_lyrics},
 };
@@ -683,7 +685,131 @@ fn apply_netease(
     None
 }
 
-// --- Google & Unison Free Fallbacks ---
+// --- Google, Bing & Unison Free Fallbacks ---
+
+const BING_TOKEN_TTL: Duration = Duration::from_secs(8 * 60);
+static BING_TOKEN_CACHE: std::sync::LazyLock<Mutex<Option<(Instant, String)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn map_bing_lang(code: &str) -> &str {
+    match code {
+        "zh-CN" | "zh" => "zh-Hans",
+        "zh-TW" => "zh-Hant",
+        "ja" => "ja",
+        "ko" => "ko",
+        "en" => "en",
+        other => other,
+    }
+}
+
+fn clear_bing_token() {
+    if let Ok(mut guard) = BING_TOKEN_CACHE.lock() {
+        *guard = None;
+    }
+}
+
+fn fetch_bing_token(agent: &ureq::Agent) -> Result<String, String> {
+    if let Ok(guard) = BING_TOKEN_CACHE.lock() {
+        if let Some((fetched_at, ref token)) = *guard {
+            if fetched_at.elapsed() < BING_TOKEN_TTL && !token.is_empty() {
+                return Ok(token.clone());
+            }
+        }
+    }
+    let mut resp = agent
+        .get("https://edge.microsoft.com/translate/auth")
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .call()
+        .map_err(|e| format!("Bing 令牌获取失败：{e}"))?;
+    let token = resp
+        .body_mut()
+        .with_config()
+        .limit(8_192)
+        .read_to_string()
+        .map_err(|e| format!("Bing 令牌读取失败：{e}"))?
+        .trim()
+        .to_owned();
+    if token.is_empty() {
+        return Err("Bing 返回空令牌".into());
+    }
+    if let Ok(mut guard) = BING_TOKEN_CACHE.lock() {
+        *guard = Some((Instant::now(), token.clone()));
+    }
+    Ok(token)
+}
+
+fn parse_bing_translate_response(val: &Value, expected: usize) -> Result<Vec<String>, String> {
+    let arr = val.as_array().ok_or("Bing 翻译响应格式无效")?;
+    if arr.len() != expected {
+        return Err("Bing 翻译返回行数不匹配".into());
+    }
+    let mut out = Vec::with_capacity(expected);
+    for item in arr {
+        let text = item["translations"]
+            .as_array()
+            .and_then(|list| list.first())
+            .and_then(|t| t["text"].as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        out.push(text);
+    }
+    Ok(out)
+}
+
+fn bing_translate_batch(
+    agent: &ureq::Agent,
+    texts: &[String],
+    tl: &str,
+    song_lang: &str,
+) -> Result<Vec<String>, String> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let payload: Vec<Value> = texts
+        .iter()
+        .map(|t| json!({ "Text": normalize_kangxi_radicals(t) }))
+        .collect();
+    let mut url =
+        url::Url::parse("https://api-edge.cognitive.microsofttranslator.com/translate").unwrap();
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("api-version", "3.0")
+            .append_pair("to", map_bing_lang(tl));
+        if song_lang != "auto" {
+            qp.append_pair("from", map_bing_lang(song_lang));
+        }
+    }
+
+    for attempt in 0..2 {
+        let token = fetch_bing_token(agent)?;
+        let mut resp = agent
+            .post(url.as_str())
+            .header("Authorization", &format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send_json(Value::Array(payload.clone()))
+            .map_err(|e| format!("Bing 翻译请求失败：{e}"))?;
+        let status = resp.status().as_u16();
+        if matches!(status, 401 | 403) && attempt == 0 {
+            clear_bing_token();
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("Bing 翻译 HTTP {status}"));
+        }
+        let val: Value = resp
+            .body_mut()
+            .with_config()
+            .limit(1_000_000)
+            .read_json()
+            .map_err(|e| format!("Bing 翻译解析失败：{e}"))?;
+        return parse_bing_translate_response(&val, texts.len());
+    }
+    Err("Bing 翻译授权失败".into())
+}
 
 const KANGXI_TO_CJK: [char; 214] = [
     '一','丨','丶','丿','乙','亅','二','亠','人','儿','入','八','冂','冖','冫','几','凵','刀','力','勹',
@@ -1146,6 +1272,50 @@ pub async fn enrich_lyrics(
                     }
                 }
 
+                // Step 2a.5: Microsoft Edge / Bing free batch translation (up to 20 lines/request)
+                let bing_pending: Vec<String> = unique
+                    .iter()
+                    .filter(|t| {
+                        let need = &needs_map[*t];
+                        let row = resolved.get(*t);
+                        need.need_t && !row.is_some_and(|r| r.translation_done && !r.translation.trim().is_empty())
+                    })
+                    .cloned()
+                    .collect();
+
+                if !bing_pending.is_empty() {
+                    let mut done_bing = 0usize;
+                    let total_bing = bing_pending.len();
+                    for chunk in bing_pending.chunks(20) {
+                        if let Ok(translated) = bing_translate_batch(&agent, chunk, &cfg.language, song_lang) {
+                            let mut any_bing = false;
+                            for (t, tr) in chunk.iter().zip(translated) {
+                                if !tr.is_empty() {
+                                    let entry = resolved.entry(t.clone()).or_default();
+                                    if !entry.translation_done {
+                                        entry.translation = tr;
+                                        entry.translation_done = true;
+                                        any_bing = true;
+                                    }
+                                }
+                            }
+                            if any_bing && !sources.iter().any(|s| s == "Bing 翻译") {
+                                sources.push("Bing 翻译".into());
+                            }
+                            done_bing += chunk.len();
+                            if any_bing && done_bing < total_bing {
+                                emit_progress(
+                                    apply_resolved(&out, &resolved),
+                                    &sources,
+                                    format!("正在通过 Bing 批量翻译：{done_bing}/{total_bing} 句…"),
+                                );
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
                 // Step 2b: Google fallback concurrently in batches of 8 for progressive streaming
                 let google_tasks: Vec<(String, bool, bool)> = unique
                     .iter()
@@ -1306,15 +1476,19 @@ pub async fn enrich_lyrics(
 // --- Manual Lyrics Search & Fetch ---
 
 #[tauri::command]
-pub async fn manual_lyrics_search(title: String, artist: String) -> Result<Vec<ManualCandidate>, String> {
+pub async fn manual_lyrics_search(
+    app: AppHandle,
+    title: String,
+    artist: String,
+) -> Result<Vec<ManualCandidate>, String> {
     let t = clean_song_title(&title);
     let a = clean_song_artist(&artist);
     if t.trim().is_empty() || t.chars().count() > 250 || a.chars().count() > 180 {
         return Err("请输入有效的歌名和歌手".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        // Mirror Electron manual-search.cjs: concurrent LRCLIB & Unison (unison.boidu.dev) queries with artist->title fallback
-        let (lrclib_rows, unison_rows) = std::thread::scope(|scope| {
+        // Concurrent LRCLIB, Unison, AMLL TTML DB & KuGou KRC queries
+        let (lrclib_rows, unison_rows, amll_rows, kugou_rows) = std::thread::scope(|scope| {
             let lrc_task = scope.spawn(|| {
                 let agent = http_agent(7);
                 let mut rows = Vec::new();
@@ -1411,12 +1585,56 @@ pub async fn manual_lyrics_search(title: String, artist: String) -> Result<Vec<M
                 rows
             });
 
-            (lrc_task.join().unwrap_or_default(), uni_task.join().unwrap_or_default())
+            let amll_task = scope.spawn(|| {
+                amll_search_candidates(&app, &t, &a)
+                    .into_iter()
+                    .map(|(file, title, artist)| ManualCandidate {
+                        id: file,
+                        provider: "amll".into(),
+                        name: "AMLL TTML".into(),
+                        title,
+                        artist,
+                        album: String::new(),
+                        duration: 0.0,
+                        synced: true,
+                        word_synced: true,
+                    })
+                    .collect::<Vec<_>>()
+            });
+
+            let kugou_task = scope.spawn(|| {
+                kugou_search_candidates(&t, &a)
+                    .into_iter()
+                    .map(|(id, title, artist, duration)| ManualCandidate {
+                        id,
+                        provider: "kugou".into(),
+                        name: "酷狗 KRC".into(),
+                        title,
+                        artist,
+                        album: String::new(),
+                        duration,
+                        synced: true,
+                        word_synced: true,
+                    })
+                    .collect::<Vec<_>>()
+            });
+
+            (
+                lrc_task.join().unwrap_or_default(),
+                uni_task.join().unwrap_or_default(),
+                amll_task.join().unwrap_or_default(),
+                kugou_task.join().unwrap_or_default(),
+            )
         });
 
         let mut results = Vec::new();
         let mut seen = HashSet::new();
-        for item in lrclib_rows.into_iter().chain(unison_rows) {
+        for item in amll_rows
+            .into_iter()
+            .chain(kugou_rows)
+            .chain(lrclib_rows)
+            .chain(unison_rows)
+        {
             if seen.insert(format!("{}:{}", item.provider, item.id)) {
                 results.push(item);
             }
@@ -1440,12 +1658,40 @@ pub async fn manual_lyrics_search(title: String, artist: String) -> Result<Vec<M
 
 #[tauri::command]
 pub async fn manual_lyrics_fetch(provider: String, id: String) -> Result<Version, String> {
-    if id.trim().is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+    let trimmed_id = id.trim().to_owned();
+    let valid_id_for_provider = match provider.as_str() {
+        "amll" => !trimmed_id.is_empty()
+            && trimmed_id.len() <= 240
+            && !trimmed_id.contains("..")
+            && !trimmed_id.contains('/')
+            && !trimmed_id.contains('\\'),
+        "kugou" => trimmed_id.split_once(':').is_some_and(|(a, b)| {
+            !a.is_empty()
+                && !b.is_empty()
+                && a.chars().all(|c| c.is_ascii_digit())
+                && b.chars().all(|c| c.is_ascii_alphanumeric())
+        }),
+        _ => !trimmed_id.is_empty() && trimmed_id.chars().all(|c| c.is_ascii_digit()),
+    };
+    if !valid_id_for_provider {
         return Err("无效的歌词候选编号".into());
     }
+    let id = trimmed_id;
     tauri::async_runtime::spawn_blocking(move || {
         let agent = http_agent(8);
         match provider.as_str() {
+            "amll" => {
+                let mut ver = amll_fetch_by_file(&id)?;
+                ver.id = format!("manual:amll:{id}");
+                ver.name = "手动选词 · AMLL TTML".into();
+                Ok(ver)
+            }
+            "kugou" => {
+                let mut ver = kugou_fetch_krc_by_id(&id)?;
+                ver.id = format!("manual:kugou:{id}");
+                ver.name = "手动选词 · 酷狗 KRC".into();
+                Ok(ver)
+            }
             "lrclib" => {
                 let url = format!("https://lrclib.net/api/get/{id}");
                 let val: Value = agent
@@ -1539,11 +1785,113 @@ pub async fn manual_lyrics_fetch(provider: String, id: String) -> Result<Version
 
 // --- Better Lyrics Browser Turnstile Verification & JWT Vault (ported from Electron browser-auth.cjs) ---
 
+const DAILY_VERIFY_COOLDOWN_MS: u64 = 30 * 60 * 1000;
+static DAILY_VERIFY_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DAILY_VERIFY_LAST_FAIL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BetterAuthStatus {
     pub authorized: bool,
     pub expires_at_ms: u64,
+    pub auto_verify_daily: bool,
+    pub last_verified_date: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct BetterDailyState {
+    last_verified_date: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyBetterLyricsVerifyResult {
+    pub status: &'static str,
+    pub date: Option<String>,
+    pub message: Option<String>,
+    pub authorized: bool,
+    pub expires_at_ms: u64,
+}
+
+#[cfg(target_os = "windows")]
+fn local_today_ymd() -> String {
+    let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe extern "system" {
+        fn GetLocalTime(lpSystemTime: *mut windows_sys::Win32::Foundation::SYSTEMTIME);
+    }
+    unsafe { GetLocalTime(&mut st) };
+    format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn local_today_ymd() -> String {
+    chrono::DateTime::<chrono::Utc>::from(SystemTime::now())
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+fn daily_state_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_local_data_dir()
+        .ok()
+        .map(|d| d.join("better-lyrics-daily.json"))
+}
+
+fn load_daily_state(app: &AppHandle) -> BetterDailyState {
+    daily_state_path(app)
+        .and_then(|p| fs::read(p).ok())
+        .and_then(|bytes| serde_json::from_slice::<BetterDailyState>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_daily_verified_date(app: &AppHandle, date: Option<String>) {
+    let Some(path) = daily_state_path(app) else {
+        return;
+    };
+    let state = BetterDailyState {
+        last_verified_date: date,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&state) {
+        let _ = crate::resume::write(&path, &bytes);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DailyVerifyGate {
+    Proceed,
+    SkippedOffline,
+    Disabled,
+    AlreadyToday,
+    Cooldown,
+}
+
+fn evaluate_daily_verify_gate(
+    offline_mode: bool,
+    auto_enabled: bool,
+    force: bool,
+    today: &str,
+    last_verified_date: Option<&str>,
+    has_valid_jwt: bool,
+    now_ms_val: u64,
+    last_fail_ms: u64,
+) -> DailyVerifyGate {
+    if offline_mode {
+        return DailyVerifyGate::SkippedOffline;
+    }
+    if !force && !auto_enabled {
+        return DailyVerifyGate::Disabled;
+    }
+    if !force && has_valid_jwt && last_verified_date == Some(today) {
+        return DailyVerifyGate::AlreadyToday;
+    }
+    if !force && last_fail_ms > 0 && now_ms_val.saturating_sub(last_fail_ms) < DAILY_VERIFY_COOLDOWN_MS
+    {
+        return DailyVerifyGate::Cooldown;
+    }
+    DailyVerifyGate::Proceed
 }
 
 fn now_ms() -> u64 {
@@ -1596,131 +1944,276 @@ fn save_better_jwt(jwt: &str) -> Result<u64, String> {
     Ok(exp)
 }
 
-#[tauri::command]
-pub fn better_lyrics_status() -> BetterAuthStatus {
+fn build_better_auth_status(app: &AppHandle) -> BetterAuthStatus {
+    let auto_verify_daily = crate::desktop_settings::is_better_lyrics_daily_auto(app);
+    let last_verified_date = load_daily_state(app).last_verified_date;
     if let Some(jwt) = load_valid_better_jwt() {
         BetterAuthStatus {
             authorized: true,
             expires_at_ms: jwt_expiry_ms(&jwt),
+            auto_verify_daily,
+            last_verified_date,
         }
     } else {
         BetterAuthStatus {
             authorized: false,
             expires_at_ms: 0,
+            auto_verify_daily,
+            last_verified_date,
         }
     }
 }
 
 #[tauri::command]
-pub fn better_lyrics_clear() -> BetterAuthStatus {
-    clear_better_jwt();
-    BetterAuthStatus {
-        authorized: false,
-        expires_at_ms: 0,
-    }
+pub fn better_lyrics_status(app: AppHandle) -> BetterAuthStatus {
+    build_better_auth_status(&app)
 }
 
 #[tauri::command]
-pub async fn better_lyrics_auth() -> Result<BetterAuthStatus, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let _guard = BETTER_AUTH_LOCK
-            .try_lock()
-            .map_err(|_| "已有 Better Lyrics 验证正在进行，请在浏览器窗口完成或稍候重试".to_string())?;
-        let server = tiny_http::Server::http("127.0.0.1:0")
-            .map_err(|e| format!("无法启动本地验证回调服务：{e}"))?;
-        let port = server
-            .server_addr()
-            .to_ip()
-            .ok_or("无法读取本地验证端口")?
-            .port();
-        let origin = format!("http://127.0.0.1:{port}");
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let auth_url = format!("{origin}/authorize/{nonce}");
+pub fn better_lyrics_clear(app: AppHandle) -> BetterAuthStatus {
+    clear_better_jwt();
+    save_daily_verified_date(&app, None);
+    DAILY_VERIFY_LAST_FAIL_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+    build_better_auth_status(&app)
+}
 
-        let html = format!(
-            r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>YTM Desk · 歌词服务验证</title><style>body{{font:16px system-ui;background:#15151d;color:#eee;max-width:600px;margin:10vh auto;padding:24px}}iframe{{width:380px;height:120px;border:0;background:transparent}}button{{padding:10px 20px;border-radius:10px;border:1px solid #444;background:#262638;color:#fff;cursor:pointer}}p{{line-height:1.7}}</style><h1>Better Lyrics 歌词服务验证</h1><p>请在下方完成 Better Lyrics 官方验证（Cloudflare Turnstile）。验证成功后返回 YTM Desk Next，即可解锁 Portato、Legato、Musixmatch 与 BiniLyrics 多来源逐字/音节歌词。</p><iframe id="challenge" src="{BETTER_ORIGIN}/challenge" title="Better Lyrics 验证"></iframe><p id="status" role="status">正在等待验证…</p><button id="cancel">取消</button><script>const frame=document.getElementById('challenge'),status=document.getElementById('status');let sent=false;window.addEventListener('message',async e=>{{if(e.origin!=={origin_json}||e.source!==frame.contentWindow||!e.data)return;if(e.data.type==='turnstile-token'&&typeof e.data.token==='string'&&!sent){{sent=true;status.textContent='正在换取授权令牌…';try{{const r=await fetch('/token/{nonce}',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{token:e.data.token}})}});const txt=await r.text();if(!r.ok)throw Error(txt);status.textContent='验证成功！请返回 YTM Desk Next 查看高阶逐字歌词。现在可以关闭此标签页。';frame.remove();document.getElementById('cancel').hidden=true;}}catch(err){{sent=false;status.textContent='提交失败：'+(err&&err.message?err.message:'未知错误')+'。请刷新重试。';}}}}else if(e.data.type==='turnstile-error'){{status.textContent='浏览器验证失败，错误码：'+String(e.data.error||'未知')+'。可刷新此页或检查代理后重试。';}}else if(e.data.type==='turnstile-expired')frame.contentWindow.postMessage({{type:'reset-turnstile'}},{origin_json});}});document.getElementById('cancel').onclick=async()=>{{await fetch('/cancel/{nonce}',{{method:'POST'}});status.textContent='已取消验证，可关闭此标签页。';frame.remove();}};</script></html>"#,
-            origin_json = serde_json::to_string(BETTER_ORIGIN).unwrap()
-        );
+fn run_better_lyrics_browser_auth_blocking() -> Result<u64, String> {
+    let _guard = BETTER_AUTH_LOCK
+        .try_lock()
+        .map_err(|_| "已有 Better Lyrics 验证正在进行，请在浏览器窗口完成或稍候重试".to_string())?;
+    let server = tiny_http::Server::http("127.0.0.1:0")
+        .map_err(|e| format!("无法启动本地验证回调服务：{e}"))?;
+    let port = server
+        .server_addr()
+        .to_ip()
+        .ok_or("无法读取本地验证端口")?
+        .port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let auth_url = format!("{origin}/authorize/{nonce}");
 
-        open::that(&auth_url).map_err(|_| "无法打开默认浏览器进行 Better Lyrics 验证".to_string())?;
+    let html = format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>YTM Desk · 歌词服务验证</title><style>body{{font:16px system-ui;background:#15151d;color:#eee;max-width:600px;margin:10vh auto;padding:24px}}iframe{{width:380px;height:120px;border:0;background:transparent}}button{{padding:10px 20px;border-radius:10px;border:1px solid #444;background:#262638;color:#fff;cursor:pointer}}p{{line-height:1.7}}</style><h1>Better Lyrics 歌词服务验证</h1><p>请在下方完成 Better Lyrics 官方验证（Cloudflare Turnstile）。验证成功后返回 YTM Desk Next，即可解锁 Portato、Legato、Musixmatch 与 BiniLyrics 多来源逐字/音节歌词。</p><iframe id="challenge" src="{BETTER_ORIGIN}/challenge" title="Better Lyrics 验证"></iframe><p id="status" role="status">正在等待验证…</p><button id="cancel">取消</button><script>const frame=document.getElementById('challenge'),status=document.getElementById('status');let sent=false;window.addEventListener('message',async e=>{{if(e.origin!=={origin_json}||e.source!==frame.contentWindow||!e.data)return;if(e.data.type==='turnstile-token'&&typeof e.data.token==='string'&&!sent){{sent=true;status.textContent='正在换取授权令牌…';try{{const r=await fetch('/token/{nonce}',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{token:e.data.token}})}});const txt=await r.text();if(!r.ok)throw Error(txt);status.textContent='验证成功！请返回 YTM Desk Next 查看高阶逐字歌词。现在可以关闭此标签页。';frame.remove();document.getElementById('cancel').hidden=true;}}catch(err){{sent=false;status.textContent='提交失败：'+(err&&err.message?err.message:'未知错误')+'。请刷新重试。';}}}}else if(e.data.type==='turnstile-error'){{status.textContent='浏览器验证失败，错误码：'+String(e.data.error||'未知')+'。可刷新此页或检查代理后重试。';}}else if(e.data.type==='turnstile-expired')frame.contentWindow.postMessage({{type:'reset-turnstile'}},{origin_json});}});document.getElementById('cancel').onclick=async()=>{{await fetch('/cancel/{nonce}',{{method:'POST'}});status.textContent='已取消验证，可关闭此标签页。';frame.remove();}};</script></html>"#,
+        origin_json = serde_json::to_string(BETTER_ORIGIN).unwrap()
+    );
 
-        let deadline = Instant::now() + Duration::from_secs(120);
-        let turnstile_token = loop {
-            if Instant::now() > deadline {
-                return Err("浏览器验证超时，请重新点击验证".into());
-            }
-            match server.recv_timeout(Duration::from_millis(500)) {
-                Ok(Some(mut req)) => {
-                    let url_path = req.url().to_owned();
-                    let method = req.method().as_str().to_owned();
-                    if method == "GET" && url_path == format!("/authorize/{nonce}") {
-                        let resp = tiny_http::Response::from_string(&html)
-                            .with_status_code(200)
-                            .with_header(
-                                tiny_http::Header::from_bytes(
-                                    &b"Content-Type"[..],
-                                    &b"text/html; charset=utf-8"[..],
-                                )
-                                .unwrap(),
+    open::that(&auth_url).map_err(|_| "无法打开默认浏览器进行 Better Lyrics 验证".to_string())?;
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let turnstile_token = loop {
+        if Instant::now() > deadline {
+            return Err("浏览器验证超时，请重新点击验证".into());
+        }
+        match server.recv_timeout(Duration::from_millis(500)) {
+            Ok(Some(mut req)) => {
+                let url_path = req.url().to_owned();
+                let method = req.method().as_str().to_owned();
+                if method == "GET" && url_path == format!("/authorize/{nonce}") {
+                    let resp = tiny_http::Response::from_string(&html)
+                        .with_status_code(200)
+                        .with_header(
+                            tiny_http::Header::from_bytes(
+                                &b"Content-Type"[..],
+                                &b"text/html; charset=utf-8"[..],
                             )
-                            .with_header(
-                                tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap(),
-                            );
-                        let _ = req.respond(resp);
-                    } else if method == "POST" && url_path == format!("/cancel/{nonce}") {
-                        let _ = req.respond(tiny_http::Response::from_string("Cancelled").with_status_code(200));
-                        return Err("Better Lyrics 验证已取消".into());
-                    } else if method == "POST" && url_path == format!("/token/{nonce}") {
-                        let mut body = String::new();
-                        let _ = req.as_reader().take(16384).read_to_string(&mut body);
-                        let parsed = serde_json::from_str::<Value>(&body).ok();
-                        let tok = parsed
-                            .as_ref()
-                            .and_then(|v| v["token"].as_str())
-                            .map(str::trim)
-                            .filter(|t| t.len() >= 10 && t.len() <= 8192 && !t.contains(['\r', '\n']));
-                        if let Some(token) = tok {
-                            let token_owned = token.to_owned();
-                            let _ = req.respond(tiny_http::Response::from_string("OK").with_status_code(200));
-                            break token_owned;
-                        } else {
-                            let _ = req.respond(
-                                tiny_http::Response::from_string("Invalid token").with_status_code(400),
-                            );
-                        }
+                            .unwrap(),
+                        )
+                        .with_header(
+                            tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap(),
+                        );
+                    let _ = req.respond(resp);
+                } else if method == "POST" && url_path == format!("/cancel/{nonce}") {
+                    let _ = req.respond(tiny_http::Response::from_string("Cancelled").with_status_code(200));
+                    return Err("Better Lyrics 验证已取消".into());
+                } else if method == "POST" && url_path == format!("/token/{nonce}") {
+                    let mut body = String::new();
+                    let _ = req.as_reader().take(16384).read_to_string(&mut body);
+                    let parsed = serde_json::from_str::<Value>(&body).ok();
+                    let tok = parsed
+                        .as_ref()
+                        .and_then(|v| v["token"].as_str())
+                        .map(str::trim)
+                        .filter(|t| t.len() >= 10 && t.len() <= 8192 && !t.contains(['\r', '\n']));
+                    if let Some(token) = tok {
+                        let token_owned = token.to_owned();
+                        let _ = req.respond(tiny_http::Response::from_string("OK").with_status_code(200));
+                        break token_owned;
                     } else {
                         let _ = req.respond(
-                            tiny_http::Response::from_string("Not found").with_status_code(404),
+                            tiny_http::Response::from_string("Invalid token").with_status_code(400),
                         );
                     }
+                } else {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string("Not found").with_status_code(404),
+                    );
                 }
-                Ok(None) => continue,
-                Err(_) => return Err("本地验证服务中断".into()),
             }
-        };
+            Ok(None) => continue,
+            Err(_) => return Err("本地验证服务中断".into()),
+        }
+    };
 
-        // Exchange Turnstile token with Better Lyrics API -> JWT
-        let agent = http_agent(15);
-        let mut resp = agent
-            .post(&format!("{BETTER_ORIGIN}/verify-turnstile"))
-            .header("Content-Type", "application/json")
-            .header("User-Agent", "YTM Desk Next/0.9.2")
-            .send_json(json!({ "token": turnstile_token }))
-            .map_err(|e| format!("Better Lyrics 验证请求失败：{e}"))?;
-        let val: Value = resp
-            .body_mut()
-            .with_config()
-            .limit(65_536)
-            .read_json()
-            .map_err(|e| format!("Better Lyrics 验证响应解析失败：{e}"))?;
-        let jwt = val["jwt"]
-            .as_str()
-            .ok_or("Better Lyrics 服务器未返回有效 JWT 授权")?;
-        let expires_at_ms = save_better_jwt(jwt)?;
-        Ok(BetterAuthStatus {
-            authorized: true,
-            expires_at_ms,
-        })
+    // Exchange Turnstile token with Better Lyrics API -> JWT
+    let agent = http_agent(15);
+    let mut resp = agent
+        .post(&format!("{BETTER_ORIGIN}/verify-turnstile"))
+        .header("Content-Type", "application/json")
+        .header("User-Agent", "YTM Desk Next/0.9.2")
+        .send_json(json!({ "token": turnstile_token }))
+        .map_err(|e| format!("Better Lyrics 验证请求失败：{e}"))?;
+    let val: Value = resp
+        .body_mut()
+        .with_config()
+        .limit(65_536)
+        .read_json()
+        .map_err(|e| format!("Better Lyrics 验证响应解析失败：{e}"))?;
+    let jwt = val["jwt"]
+        .as_str()
+        .ok_or("Better Lyrics 服务器未返回有效 JWT 授权")?;
+    save_better_jwt(jwt)
+}
+
+#[tauri::command]
+pub async fn better_lyrics_auth(app: AppHandle) -> Result<BetterAuthStatus, String> {
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _expires = run_better_lyrics_browser_auth_blocking()?;
+        let today = local_today_ymd();
+        save_daily_verified_date(&app_clone, Some(today));
+        DAILY_VERIFY_LAST_FAIL_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+        Ok(build_better_auth_status(&app_clone))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn ensure_daily_better_lyrics_verify(
+    app: AppHandle,
+    force: Option<bool>,
+) -> Result<DailyBetterLyricsVerifyResult, String> {
+    let force = force.unwrap_or(false);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let today = local_today_ymd();
+        let offline_mode = crate::desktop_settings::is_offline_mode(&app_clone);
+        let auto_enabled = crate::desktop_settings::is_better_lyrics_daily_auto(&app_clone);
+        let daily_state = load_daily_state(&app_clone);
+        let valid_jwt = load_valid_better_jwt();
+        let expires_at_ms = valid_jwt.as_deref().map(jwt_expiry_ms).unwrap_or(0);
+        let now = now_ms();
+        let last_fail = DAILY_VERIFY_LAST_FAIL_MS.load(std::sync::atomic::Ordering::Relaxed);
+
+        match evaluate_daily_verify_gate(
+            offline_mode,
+            auto_enabled,
+            force,
+            &today,
+            daily_state.last_verified_date.as_deref(),
+            valid_jwt.is_some(),
+            now,
+            last_fail,
+        ) {
+            DailyVerifyGate::SkippedOffline => {
+                return Ok(DailyBetterLyricsVerifyResult {
+                    status: "skipped_offline",
+                    date: daily_state.last_verified_date,
+                    message: None,
+                    authorized: valid_jwt.is_some(),
+                    expires_at_ms,
+                });
+            }
+            DailyVerifyGate::Disabled => {
+                return Ok(DailyBetterLyricsVerifyResult {
+                    status: "disabled",
+                    date: daily_state.last_verified_date,
+                    message: None,
+                    authorized: valid_jwt.is_some(),
+                    expires_at_ms,
+                });
+            }
+            DailyVerifyGate::AlreadyToday => {
+                return Ok(DailyBetterLyricsVerifyResult {
+                    status: "already_today",
+                    date: Some(today),
+                    message: None,
+                    authorized: true,
+                    expires_at_ms,
+                });
+            }
+            DailyVerifyGate::Cooldown => {
+                return Ok(DailyBetterLyricsVerifyResult {
+                    status: "cooldown",
+                    date: daily_state.last_verified_date,
+                    message: None,
+                    authorized: valid_jwt.is_some(),
+                    expires_at_ms,
+                });
+            }
+            DailyVerifyGate::Proceed => {}
+        }
+
+        // If we already hold a valid JWT with >2 hours of lifetime left and this is an automatic check,
+        // mark today as verified without interrupting the user with a browser tab.
+        if !force && valid_jwt.is_some() && expires_at_ms > now + 2 * 60 * 60 * 1000 {
+            save_daily_verified_date(&app_clone, Some(today.clone()));
+            return Ok(DailyBetterLyricsVerifyResult {
+                status: "verified",
+                date: Some(today),
+                message: None,
+                authorized: true,
+                expires_at_ms,
+            });
+        }
+
+        if DAILY_VERIFY_RUNNING
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return Ok(DailyBetterLyricsVerifyResult {
+                status: "cooldown",
+                date: daily_state.last_verified_date,
+                message: Some("已有 Better Lyrics 验证正在进行".into()),
+                authorized: valid_jwt.is_some(),
+                expires_at_ms,
+            });
+        }
+
+        let outcome = run_better_lyrics_browser_auth_blocking();
+        DAILY_VERIFY_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        match outcome {
+            Ok(new_exp) => {
+                save_daily_verified_date(&app_clone, Some(today.clone()));
+                DAILY_VERIFY_LAST_FAIL_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+                Ok(DailyBetterLyricsVerifyResult {
+                    status: "verified",
+                    date: Some(today),
+                    message: None,
+                    authorized: true,
+                    expires_at_ms: new_exp,
+                })
+            }
+            Err(err) => {
+                DAILY_VERIFY_LAST_FAIL_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+                Ok(DailyBetterLyricsVerifyResult {
+                    status: "failed",
+                    date: daily_state.last_verified_date,
+                    message: Some(err),
+                    authorized: load_valid_better_jwt().is_some(),
+                    expires_at_ms: load_valid_better_jwt()
+                        .as_deref()
+                        .map(jwt_expiry_ms)
+                        .unwrap_or(0),
+                })
+            }
+        }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1788,7 +2281,8 @@ pub async fn list_track_sources(
         let agent = http_agent(8);
         let song_ref = &song;
 
-        let (variants_res, better_res, unison_res, lrclib_res, native_res) = std::thread::scope(|scope| {
+        let (variants_res, better_res, amll_res, kugou_res, unison_res, lrclib_res, native_res) =
+            std::thread::scope(|scope| {
             let h_var = scope.spawn(|| {
                 let url = format!("https://unison.boidu.dev/lyrics/variants/{}?limit=30", song_ref.id);
                 let mut resp = agent
@@ -1846,12 +2340,16 @@ pub async fn list_track_sources(
                 Ok::<Vec<SourceCandidateInfo>, String>(out)
             });
             let h_better = scope.spawn(|| better_lyrics(song_ref, duration));
+            let h_amll = scope.spawn(|| amll_lyrics(&app, song_ref));
+            let h_kugou = scope.spawn(|| kugou_lyrics(song_ref, duration));
             let h_unison = scope.spawn(|| unison_lyrics(song_ref, duration));
             let h_lrclib = scope.spawn(|| lrclib(song_ref, duration));
             let h_native = scope.spawn(|| native_lyrics(&song_ref.id));
             (
                 h_var.join().unwrap_or_else(|_| Err("任务异常中止".into())),
                 h_better.join().unwrap_or_default(),
+                h_amll.join().unwrap_or_default(),
+                h_kugou.join().unwrap_or_default(),
                 h_unison.join().unwrap_or_default(),
                 h_lrclib.join().unwrap_or_default(),
                 h_native.join().unwrap_or_default(),
@@ -1862,7 +2360,7 @@ pub async fn list_track_sources(
         let mut errors = Vec::new();
         let mut seen_keys = HashSet::new();
 
-        for v in better_res {
+        for v in better_res.into_iter().chain(amll_res).chain(kugou_res) {
             if seen_keys.insert(v.id.clone()) {
                 sources.push(candidate_from_version(&v));
             }
@@ -1964,7 +2462,11 @@ pub async fn select_track_source(
         }
         if found.is_none() {
             let mut candidates = Vec::new();
-            if target_id.starts_with("better")
+            if target_id.starts_with("amll") {
+                candidates.extend(amll_lyrics(&app, &song));
+            } else if target_id.starts_with("kugou") {
+                candidates.extend(kugou_lyrics(&song, duration));
+            } else if target_id.starts_with("better")
                 || target_id.starts_with("musixmatch")
                 || target_id.starts_with("binilyrics")
             {
@@ -2080,5 +2582,71 @@ mod tests {
         assert!(is_good_romanization_for_lang("inu", "犬", "ja"));
         assert!(is_good_romanization_for_lang("yakusoku", "約束", "ja"));
         assert!(is_good_romanization_for_lang("yōso", "要素", "ja"));
+    }
+
+    #[test]
+    fn gates_daily_better_lyrics_verification_by_date_offline_and_cooldown() {
+        let now = 10_000_000u64;
+        // Offline always skips (even when forced)
+        assert_eq!(
+            evaluate_daily_verify_gate(true, true, false, "2026-12-22", None, false, now, 0),
+            DailyVerifyGate::SkippedOffline
+        );
+        assert_eq!(
+            evaluate_daily_verify_gate(true, true, true, "2026-12-22", None, false, now, 0),
+            DailyVerifyGate::SkippedOffline
+        );
+        // Disabled skips unless forced
+        assert_eq!(
+            evaluate_daily_verify_gate(false, false, false, "2026-12-22", None, false, now, 0),
+            DailyVerifyGate::Disabled
+        );
+        assert_eq!(
+            evaluate_daily_verify_gate(false, false, true, "2026-12-22", None, false, now, 0),
+            DailyVerifyGate::Proceed
+        );
+        // Already verified today with valid JWT skips unless forced
+        assert_eq!(
+            evaluate_daily_verify_gate(false, true, false, "2026-12-22", Some("2026-12-22"), true, now, 0),
+            DailyVerifyGate::AlreadyToday
+        );
+        assert_eq!(
+            evaluate_daily_verify_gate(false, true, true, "2026-12-22", Some("2026-12-22"), true, now, 0),
+            DailyVerifyGate::Proceed
+        );
+        // New day proceeds
+        assert_eq!(
+            evaluate_daily_verify_gate(false, true, false, "2026-12-22", Some("2026-12-21"), true, now, 0),
+            DailyVerifyGate::Proceed
+        );
+        // Failure cooldown blocks automatic retry for 30 min, allows after expiry or on force
+        let recent_fail = now - 5 * 60 * 1000;
+        assert_eq!(
+            evaluate_daily_verify_gate(false, true, false, "2026-12-22", None, false, now, recent_fail),
+            DailyVerifyGate::Cooldown
+        );
+        assert_eq!(
+            evaluate_daily_verify_gate(false, true, true, "2026-12-22", None, false, now, recent_fail),
+            DailyVerifyGate::Proceed
+        );
+        let expired_fail = now - DAILY_VERIFY_COOLDOWN_MS - 1;
+        assert_eq!(
+            evaluate_daily_verify_gate(false, true, false, "2026-12-22", None, false, now, expired_fail),
+            DailyVerifyGate::Proceed
+        );
+    }
+
+    #[test]
+    fn parses_bing_batch_translate_response() {
+        let resp = json!([
+            { "translations": [{ "text": "奔向夜晚", "to": "zh-Hans" }] },
+            { "translations": [{ "text": "在两人独处的天空下", "to": "zh-Hans" }] }
+        ]);
+        let parsed = parse_bing_translate_response(&resp, 2).unwrap();
+        assert_eq!(parsed, vec!["奔向夜晚", "在两人独处的天空下"]);
+        assert!(parse_bing_translate_response(&resp, 3).is_err());
+        assert_eq!(map_bing_lang("zh-CN"), "zh-Hans");
+        assert_eq!(map_bing_lang("zh-TW"), "zh-Hant");
+        assert_eq!(map_bing_lang("ja"), "ja");
     }
 }

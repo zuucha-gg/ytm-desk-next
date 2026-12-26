@@ -2,6 +2,7 @@
   export type DesktopPreferences = {
     closeToTray:boolean;notifications:boolean;notifyFocused:boolean;playOnStart:boolean;
     startMinimized:boolean;systemTitlebar:boolean;zoom:number;offlineMode?:boolean;
+    autoVerifyBetterLyricsDaily?:boolean;
   };
   export type DesktopStatus = {preferences:DesktopPreferences;autostart:boolean;customIcon:boolean};
 </script>

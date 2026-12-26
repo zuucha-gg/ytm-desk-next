@@ -1367,6 +1367,39 @@ pub async fn karaoke_prepare_and_play(
     Ok(build_status(&app))
 }
 
+fn apply_key_tempo(
+    mut effects: crate::resume::AudioEffects,
+    pitch: Option<i8>,
+    speed: Option<f32>,
+) -> Result<crate::resume::AudioEffects, String> {
+    if let Some(p) = pitch {
+        if !(-12..=12).contains(&p) {
+            return Err("升降调需介于 -12 至 +12 半音之间".into());
+        }
+        effects.pitch = p;
+    }
+    if let Some(s) = speed {
+        if !s.is_finite() || !(0.5..=2.0).contains(&s) {
+            return Err("播放速度需介于 0.5x 至 2.0x 之间".into());
+        }
+        effects.speed = (s * 100.0).round() / 100.0;
+    }
+    effects.validated()
+}
+
+#[tauri::command]
+pub async fn karaoke_set_key_tempo(
+    pitch: Option<i8>,
+    speed: Option<f32>,
+    playback: tauri::State<'_, crate::playback::Playback>,
+) -> Result<crate::playback::Snapshot, String> {
+    let snap = playback.request(crate::playback::Command::Snapshot).await?;
+    let next = apply_key_tempo(snap.audio_effects, pitch, speed)?;
+    playback
+        .request(crate::playback::Command::AudioEffects(next))
+        .await
+}
+
 #[tauri::command]
 pub async fn karaoke_set_vocal_mix(
     app: AppHandle,
@@ -1707,4 +1740,30 @@ pub async fn karaoke_pitch_map(
     })
     .await
     .map_err(|_| "音高图提取任务中断".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_key_and_tempo_updates_preserving_other_effects() {
+        let mut base = crate::resume::AudioEffects::default();
+        base.loudness_normalization = true;
+        base.crossfade_seconds = 4;
+
+        let updated = apply_key_tempo(base, Some(-3), Some(0.9)).unwrap();
+        assert_eq!(updated.pitch, -3);
+        assert!((updated.speed - 0.9).abs() < 1e-6);
+        assert!(updated.loudness_normalization);
+        assert_eq!(updated.crossfade_seconds, 4);
+
+        let pitch_only = apply_key_tempo(updated, Some(6), None).unwrap();
+        assert_eq!(pitch_only.pitch, 6);
+        assert!((pitch_only.speed - 0.9).abs() < 1e-6);
+
+        assert!(apply_key_tempo(base, Some(13), None).is_err());
+        assert!(apply_key_tempo(base, None, Some(2.5)).is_err());
+        assert!(apply_key_tempo(base, None, Some(f32::NAN)).is_err());
+    }
 }

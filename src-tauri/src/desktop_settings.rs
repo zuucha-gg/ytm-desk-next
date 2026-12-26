@@ -36,6 +36,7 @@ pub(crate) struct Preferences {
     pub system_titlebar: bool,
     pub zoom: u16,
     pub offline_mode: bool,
+    pub auto_verify_better_lyrics_daily: bool,
 }
 
 impl Default for Preferences {
@@ -49,6 +50,7 @@ impl Default for Preferences {
             system_titlebar: false,
             zoom: 100,
             offline_mode: false,
+            auto_verify_better_lyrics_daily: true,
         }
     }
 }
@@ -122,6 +124,26 @@ impl DesktopSettings {
 pub(crate) fn is_offline_mode(app: &AppHandle) -> bool {
     app.try_state::<DesktopSettings>()
         .is_some_and(|settings| settings.current().offline_mode)
+}
+
+pub(crate) fn is_better_lyrics_daily_auto(app: &AppHandle) -> bool {
+    app.try_state::<DesktopSettings>()
+        .map_or(true, |settings| settings.current().auto_verify_better_lyrics_daily)
+}
+
+#[tauri::command]
+pub(crate) async fn set_better_lyrics_daily_auto(
+    app: AppHandle,
+    state: State<'_, DesktopSettings>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let mut next = state.current();
+    next.auto_verify_better_lyrics_daily = enabled;
+    let file = data(&app, "desktop-preferences.json")?;
+    let bytes = serde_json::to_vec(&next).map_err(|_| "无法保存桌面设置")?;
+    crate::resume::write(&file, &bytes)?;
+    *state.0.lock().map_err(|_| "无法应用桌面设置")? = next;
+    Ok(enabled)
 }
 
 #[tauri::command]

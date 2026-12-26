@@ -44,7 +44,7 @@
   } | null>(null);
   let updateError = $state('');
   let updateInstallMsg = $state('');
-  const ver = $derived(version || '1.1.6');
+  const ver = $derived(version || '1.1.7');
 
   function toggleIncludePreview(next: boolean) {
     includePreview = next;
@@ -82,9 +82,25 @@
 
   const releases = [
     {
+      ver: '1.1.7',
+      date: '26 Dec 2026',
+      current: true,
+      sections: [
+        {
+          title: '1.1.7 K 歌精密采点升级、新歌词/翻译源与每日自动验证',
+          items: [
+            'K 歌练唱室全面升级：新增实时升降调（-6 ~ +6 半音，屏幕音准条同步平移）、变速练唱、导唱旋律音、人声导唱混音、八度容错、麦克风延迟校准、实时颤音（Vibrato）检测、5 维 SVG 雷达图结算报告与 A-B 循环练唱。',
+            '修复 K 歌结算评分切歌即刷掉的问题：结算弹窗改为独立冻结快照并支持随时回看「上次评分」。',
+            '新增 AMLL TTML DB（精品逐字含人工翻译/罗马音）、酷狗 KRC（逐字解密解析）及 Bing / Edge 免费批量翻译兜底。',
+            '新增每日自动验证 Better Lyrics（启动、跨零点与重连自动检查），并在歌词源设置页展示状态与开关。',
+          ],
+        },
+      ],
+    },
+    {
       ver: '1.1.6',
       date: '21 Dec 2026',
-      current: true,
+      current: false,
       sections: [
         {
           title: '1.1.6 离线与弱网强化、返回逻辑、间奏与日语罗马音根治',

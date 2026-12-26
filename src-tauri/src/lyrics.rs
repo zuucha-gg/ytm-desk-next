@@ -739,6 +739,7 @@ pub async fn song_lyrics(
     let want = |key: &str| req_providers.is_empty() || req_providers.iter()
         .any(|p| p.split('_').next() == Some(key));
     let want_better = want("better") || want("portato") || want("legato") || want("musixmatch") || want("binilyrics");
+    let want_amll = want("amll");
     let want_lyricsplus = want("lyricsplus");
     let want_unison = want("unison");
     let want_lrc = want("lrclib");
@@ -823,7 +824,7 @@ pub async fn song_lyrics(
                 if let Some(uid) = preferred_source.as_deref().and_then(|k| k.strip_prefix("unison:")) {
                     query!(0, "pinned", move || unison_lyrics_by_id(uid).into_iter().collect());
                 }
-                query!(3, "unison", || unison_lyrics(&song, duration));
+                query!(4, "unison", || unison_lyrics(&song, duration));
             }
             if want_better {
                 let sender = tx.clone();
@@ -832,12 +833,15 @@ pub async fn song_lyrics(
                 };
                 query!(1, "better", || better_lyrics_progress(&song, duration, early));
             }
-            if want_lyricsplus { query!(2, "lyricsplus", || lyricsplus_lyrics(&song, duration)); }
-            if want_lrc { query!(4, "lrclib", || lrclib(&song, duration)); }
-            if want_kugou { query!(5, "kugou", || kugou_lyrics(&song, duration)); }
-            if want_zemer { query!(6, "zemer", || zemer_lyrics(&song)); }
+            if want_amll {
+                query!(2, "amll", || amll_lyrics(&app, &song));
+            }
+            if want_lyricsplus { query!(3, "lyricsplus", || lyricsplus_lyrics(&song, duration)); }
+            if want_lrc { query!(5, "lrclib", || lrclib(&song, duration)); }
+            if want_kugou { query!(6, "kugou", || kugou_lyrics(&song, duration)); }
+            if want_zemer { query!(7, "zemer", || zemer_lyrics(&song)); }
             if want_youtube {
-                query!(7, "youtube", || {
+                query!(8, "youtube", || {
                     let lines = native_lyrics(&song.id);
                     if lines.is_empty() { vec![] } else {
                         vec![Version { id: "youtube:text".into(), name: "YouTube Music · 文本".into(), synced: false, lines }]
@@ -1855,6 +1859,606 @@ pub(crate) fn lyricsplus_lyrics(song: &Song, duration: Option<f64>) -> Vec<Versi
     Vec::new()
 }
 
+const KRC_XOR_KEY: [u8; 16] = [
+    64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105,
+];
+
+const AMLL_INDEX_URLS: [&str; 2] = [
+    "https://cdn.jsdelivr.net/gh/Steve-xmh/amll-ttml-db@main/metadata/raw-lyrics-index.jsonl",
+    "https://raw.githubusercontent.com/Steve-xmh/amll-ttml-db/main/metadata/raw-lyrics-index.jsonl",
+];
+const AMLL_RAW_BASES: [&str; 2] = [
+    "https://cdn.jsdelivr.net/gh/Steve-xmh/amll-ttml-db@main/raw-lyrics/",
+    "https://raw.githubusercontent.com/Steve-xmh/amll-ttml-db/main/raw-lyrics/",
+];
+const AMLL_INDEX_TTL_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Clone, Debug)]
+pub(crate) struct AmllIndexEntry {
+    pub raw_lyric_file: String,
+    pub titles: Vec<String>,
+    pub artists: Vec<String>,
+}
+
+static AMLL_INDEX_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<Option<(std::time::Instant, Vec<AmllIndexEntry>)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn valid_amll_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 240
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('?')
+        && !name.contains('#')
+}
+
+pub(crate) fn parse_amll_jsonl(raw: &str) -> Vec<AmllIndexEntry> {
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(file) = val["rawLyricFile"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| valid_amll_filename(s))
+        else {
+            continue;
+        };
+        let mut titles = Vec::new();
+        let mut artists = Vec::new();
+        if let Some(meta) = val["metadata"].as_array() {
+            for pair in meta {
+                let Some(arr) = pair.as_array() else {
+                    continue;
+                };
+                if arr.len() < 2 {
+                    continue;
+                }
+                let key = arr[0].as_str().unwrap_or_default();
+                let vals = arr[1].as_array();
+                match key {
+                    "musicName" => {
+                        if let Some(list) = vals {
+                            for v in list {
+                                if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                    titles.push(s.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    "artists" => {
+                        if let Some(list) = vals {
+                            for v in list {
+                                if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                    artists.push(s.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !titles.is_empty() {
+            entries.push(AmllIndexEntry {
+                raw_lyric_file: file.to_owned(),
+                titles,
+                artists,
+            });
+        }
+    }
+    entries
+}
+
+pub(crate) fn match_amll_index<'a>(
+    entries: &'a [AmllIndexEntry],
+    title: &str,
+    artist: &str,
+    limit: usize,
+) -> Vec<(f64, &'a AmllIndexEntry)> {
+    let clean_t = clean_song_title(title);
+    let clean_a = clean_song_artist(artist);
+    if clean_t.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(f64, &'a AmllIndexEntry)> = Vec::new();
+    for entry in entries {
+        let best_t = entry
+            .titles
+            .iter()
+            .map(|et| text_similarity(&clean_t, &clean_song_title(et)))
+            .fold(0.0_f64, f64::max);
+        if best_t < 0.62 {
+            continue;
+        }
+        let score = if clean_a.is_empty() {
+            if best_t < 0.78 {
+                continue;
+            }
+            best_t
+        } else {
+            let best_a = entry
+                .artists
+                .iter()
+                .map(|ea| text_similarity(&clean_a, &clean_song_artist(ea)))
+                .fold(0.0_f64, f64::max);
+            let combined = best_t * 0.70 + best_a * 0.30;
+            if combined < 0.62 || (best_t < 0.90 && best_a < 0.25) {
+                continue;
+            }
+            combined
+        };
+        scored.push((score, entry));
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.truncate(limit);
+    scored
+}
+
+fn load_amll_index(app: &AppHandle) -> Vec<AmllIndexEntry> {
+    if let Ok(guard) = AMLL_INDEX_CACHE.lock() {
+        if let Some((loaded_at, ref entries)) = *guard {
+            if loaded_at.elapsed().as_secs() < AMLL_INDEX_TTL_SECS && !entries.is_empty() {
+                return entries.clone();
+            }
+        }
+    }
+
+    let disk_path = app
+        .path()
+        .app_local_data_dir()
+        .ok()
+        .map(|d| d.join("amll-ttml-index.jsonl"));
+
+    let mut disk_fresh = false;
+    let mut disk_raw: Option<String> = None;
+    if let Some(ref p) = disk_path {
+        if let Ok(meta) = fs::metadata(p) {
+            if meta.is_file() && meta.len() > 0 && meta.len() <= 32 * 1024 * 1024 {
+                disk_fresh = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age.as_secs() < AMLL_INDEX_TTL_SECS);
+                if disk_fresh || crate::desktop_settings::is_offline_mode(app) {
+                    disk_raw = fs::read_to_string(p).ok();
+                }
+            }
+        }
+    }
+
+    let raw = if disk_fresh {
+        disk_raw
+    } else if crate::desktop_settings::is_offline_mode(app) {
+        disk_raw
+    } else {
+        let agent = lyrics_http_agent(8);
+        let mut fetched: Option<String> = None;
+        for url in AMLL_INDEX_URLS {
+            if let Ok(mut resp) = agent
+                .get(url)
+                .header("User-Agent", "YTM Desk Next/1.1.6")
+                .call()
+            {
+                if resp.status().as_u16() == 200 {
+                    if let Ok(text) = resp
+                        .body_mut()
+                        .with_config()
+                        .limit(24 * 1024 * 1024)
+                        .read_to_string()
+                    {
+                        if !text.trim().is_empty() {
+                            if let Some(ref p) = disk_path {
+                                let _ = crate::resume::write(p, text.as_bytes());
+                            }
+                            fetched = Some(text);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        fetched.or_else(|| {
+            disk_raw.or_else(|| disk_path.as_ref().and_then(|p| fs::read_to_string(p).ok()))
+        })
+    };
+
+    let entries = raw.map(|s| parse_amll_jsonl(&s)).unwrap_or_default();
+    if !entries.is_empty() {
+        if let Ok(mut guard) = AMLL_INDEX_CACHE.lock() {
+            *guard = Some((std::time::Instant::now(), entries.clone()));
+        }
+    }
+    entries
+}
+
+pub(crate) fn amll_fetch_by_file(raw_file: &str) -> Result<Version, String> {
+    let trimmed = raw_file.trim();
+    if !valid_amll_filename(trimmed) {
+        return Err("无效的 AMLL 歌词文件名".into());
+    }
+    let agent = lyrics_http_agent(6);
+    for base in AMLL_RAW_BASES {
+        let url = format!("{base}{trimmed}");
+        if let Ok(mut resp) = agent
+            .get(&url)
+            .header("User-Agent", "YTM Desk Next/1.1.6")
+            .call()
+        {
+            if resp.status().as_u16() == 200 {
+                if let Ok(ttml) = resp
+                    .body_mut()
+                    .with_config()
+                    .limit(4 * 1024 * 1024)
+                    .read_to_string()
+                {
+                    let lines = parse_ttml(&ttml);
+                    if !lines.is_empty() {
+                        return Ok(Version {
+                            id: "amll:ttml".into(),
+                            name: "AMLL TTML".into(),
+                            synced: true,
+                            lines,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Err("未能从 AMLL TTML DB 获取歌词".into())
+}
+
+pub(crate) fn amll_lyrics(app: &AppHandle, song: &Song) -> Vec<Version> {
+    if crate::desktop_settings::is_offline_mode(app) {
+        return Vec::new();
+    }
+    let title = clean_song_title(&song.title);
+    let artist = clean_song_artist(artist_name(&song.detail));
+    if title.is_empty() {
+        return Vec::new();
+    }
+    let entries = load_amll_index(app);
+    let matches = match_amll_index(&entries, &title, &artist, 2);
+    for (_, entry) in matches {
+        if let Ok(ver) = amll_fetch_by_file(&entry.raw_lyric_file) {
+            return vec![ver];
+        }
+    }
+    Vec::new()
+}
+
+pub(crate) fn amll_search_candidates(
+    app: &AppHandle,
+    title: &str,
+    artist: &str,
+) -> Vec<(String, String, String)> {
+    let entries = load_amll_index(app);
+    match_amll_index(&entries, title, artist, 8)
+        .into_iter()
+        .map(|(_, e)| {
+            (
+                e.raw_lyric_file.clone(),
+                e.titles.first().cloned().unwrap_or_default(),
+                e.artists.join(" / "),
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn decode_krc_bytes(raw: &[u8]) -> Option<String> {
+    use std::io::Read as _;
+    if raw.len() <= 4 || &raw[..4] != b"krc1" {
+        return None;
+    }
+    let decrypted: Vec<u8> = raw[4..]
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| b ^ KRC_XOR_KEY[i % KRC_XOR_KEY.len()])
+        .collect();
+    let decoder = flate2::read::ZlibDecoder::new(&decrypted[..]);
+    let mut out = Vec::new();
+    decoder.take(4 * 1024 * 1024).read_to_end(&mut out).ok()?;
+    let text = String::from_utf8(out).ok()?;
+    Some(text.trim_start_matches('\u{feff}').to_owned())
+}
+
+fn parse_krc_language_translations(krc_text: &str) -> Vec<String> {
+    use base64::Engine as _;
+    for line in krc_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("[language:") {
+            let b64 = rest.trim_end_matches(']').trim();
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if let Some(contents) = val["content"].as_array() {
+                for item in contents {
+                    if item["type"].as_i64() == Some(1) {
+                        if let Some(arr) = item["lyricContent"].as_array() {
+                            return arr
+                                .iter()
+                                .map(|row| {
+                                    row.as_array()
+                                        .map(|parts| {
+                                            parts
+                                                .iter()
+                                                .filter_map(Value::as_str)
+                                                .collect::<String>()
+                                                .trim()
+                                                .to_owned()
+                                        })
+                                        .unwrap_or_default()
+                                })
+                                .collect();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+pub(crate) fn parse_krc(krc_text: &str) -> Vec<Lyric> {
+    let translations = parse_krc_language_translations(krc_text);
+    let mut lines: Vec<Lyric> = Vec::new();
+    let mut lyric_row_idx = 0usize;
+
+    for raw_line in krc_text.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with('[') {
+            continue;
+        }
+        let Some(close_bracket) = line.find(']') else {
+            continue;
+        };
+        let header = &line[1..close_bracket];
+        let Some((start_str, dur_str)) = header.split_once(',') else {
+            continue;
+        };
+        let (Ok(line_start_ms), Ok(line_dur_ms)) =
+            (start_str.trim().parse::<u64>(), dur_str.trim().parse::<u64>())
+        else {
+            continue;
+        };
+        let body = &line[close_bracket + 1..];
+        let mut words: Vec<TimedWord> = Vec::new();
+        let mut full_text = String::new();
+        let mut rest = body;
+        while let Some(lt) = rest.find('<') {
+            let prefix = &rest[..lt];
+            if !prefix.is_empty() {
+                full_text.push_str(prefix);
+            }
+            rest = &rest[lt + 1..];
+            let Some(gt) = rest.find('>') else {
+                break;
+            };
+            let tag = &rest[..gt];
+            rest = &rest[gt + 1..];
+            let next_lt = rest.find('<').unwrap_or(rest.len());
+            let word_text = &rest[..next_lt];
+            rest = &rest[next_lt..];
+
+            let mut parts = tag.split(',');
+            let offset_ms = parts.next().and_then(|s| s.trim().parse::<u64>().ok());
+            let w_dur_ms = parts.next().and_then(|s| s.trim().parse::<u64>().ok());
+            if let (Some(off), Some(dur)) = (offset_ms, w_dur_ms) {
+                let start = (line_start_ms + off) as f64 / 1000.0;
+                let end = (line_start_ms + off + dur) as f64 / 1000.0;
+                if !word_text.is_empty() {
+                    words.push(TimedWord {
+                        text: word_text.to_owned(),
+                        start,
+                        end: end.max(start),
+                    });
+                }
+            }
+            full_text.push_str(word_text);
+        }
+        if !rest.is_empty() {
+            full_text.push_str(rest);
+        }
+        let trimmed_text = full_text.trim();
+        let tr = translations
+            .get(lyric_row_idx)
+            .cloned()
+            .unwrap_or_default();
+        lyric_row_idx += 1;
+        if trimmed_text.is_empty() {
+            continue;
+        }
+        let line_start = line_start_ms as f64 / 1000.0;
+        let _line_end = (line_start_ms + line_dur_ms) as f64 / 1000.0;
+        lines.push(Lyric {
+            time: line_start,
+            text: trimmed_text.to_owned(),
+            translation: tr,
+            romanization: String::new(),
+            words,
+            romanization_words: Vec::new(),
+            voice: String::new(),
+            background: false,
+        });
+    }
+    finalize_line_word_ends(&mut lines);
+    lines
+}
+
+fn search_kugou_krc_candidates(
+    agent: &ureq::Agent,
+    title: &str,
+    artist: &str,
+    duration: Option<f64>,
+    timeout: Duration,
+) -> Vec<(String, String, String, String, f64, f64)> {
+    let keyword = if artist.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{title} - {artist}")
+    };
+    let Ok(mut addr) = url::Url::parse("https://krcs.kugou.com/search") else {
+        return Vec::new();
+    };
+    {
+        let mut qp = addr.query_pairs_mut();
+        qp.append_pair("ver", "1")
+            .append_pair("man", "yes")
+            .append_pair("client", "mobi")
+            .append_pair("keyword", &keyword);
+        if let Some(d) = duration.filter(|d| d.is_finite() && *d > 0.0) {
+            qp.append_pair("duration", &((d * 1000.0).round() as i64).to_string());
+        }
+    }
+    let Ok(mut resp) = agent
+        .get(addr.as_str())
+        .config()
+        .timeout_global(Some(timeout))
+        .build()
+        .call()
+    else {
+        return Vec::new();
+    };
+    let Ok(val) = resp
+        .body_mut()
+        .with_config()
+        .limit(1_000_000)
+        .read_json::<Value>()
+    else {
+        return Vec::new();
+    };
+    let Some(arr) = val["candidates"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let id = item["id"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| item["id"].as_i64().map(|n| n.to_string()))
+            .unwrap_or_default();
+        let accesskey = item["accesskey"].as_str().unwrap_or_default().to_owned();
+        if id.is_empty() || accesskey.is_empty() {
+            continue;
+        }
+        let song_name = item["song"].as_str().unwrap_or_default().to_owned();
+        let singer = item["singer"].as_str().unwrap_or_default().to_owned();
+        let dur_sec = item["duration"].as_f64().unwrap_or(0.0) / 1000.0;
+        let t_sim = text_similarity(title, &clean_song_title(&song_name));
+        let a_sim = if artist.is_empty() {
+            0.5
+        } else {
+            text_similarity(artist, &clean_song_artist(&singer))
+        };
+        let dur_bonus = match duration.filter(|d| *d > 0.0) {
+            Some(d) if dur_sec > 0.0 => {
+                let diff = (dur_sec - d).abs();
+                if diff <= 3.0 {
+                    0.2
+                } else if diff <= 8.0 {
+                    0.05
+                } else {
+                    -0.3
+                }
+            }
+            _ => 0.0,
+        };
+        let score = t_sim * 0.65 + a_sim * 0.35 + dur_bonus;
+        out.push((id, accesskey, song_name, singer, dur_sec, score));
+    }
+    out.sort_by(|a, b| b.5.total_cmp(&a.5));
+    out
+}
+
+fn download_kugou_krc(
+    agent: &ureq::Agent,
+    id: &str,
+    accesskey: &str,
+    timeout: Duration,
+) -> Option<Version> {
+    use base64::Engine as _;
+    let mut daddr = url::Url::parse("https://krcs.kugou.com/download").ok()?;
+    daddr
+        .query_pairs_mut()
+        .append_pair("ver", "1")
+        .append_pair("client", "pc")
+        .append_pair("id", id)
+        .append_pair("accesskey", accesskey)
+        .append_pair("fmt", "krc")
+        .append_pair("charset", "utf8");
+    let mut resp = agent
+        .get(daddr.as_str())
+        .config()
+        .timeout_global(Some(timeout))
+        .build()
+        .call()
+        .ok()?;
+    let val = resp
+        .body_mut()
+        .with_config()
+        .limit(2_000_000)
+        .read_json::<Value>()
+        .ok()?;
+    let encoded = val["content"].as_str().filter(|s| !s.is_empty())?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    let krc_text = decode_krc_bytes(&raw)?;
+    let lines = parse_krc(&krc_text);
+    if lines.is_empty() {
+        return None;
+    }
+    Some(Version {
+        id: "kugou:krc".into(),
+        name: "酷狗 KRC".into(),
+        synced: true,
+        lines,
+    })
+}
+
+pub(crate) fn kugou_search_candidates(
+    title: &str,
+    artist: &str,
+) -> Vec<(String, String, String, f64)> {
+    let t = clean_song_title(title);
+    let a = clean_song_artist(artist);
+    if t.is_empty() {
+        return Vec::new();
+    }
+    let agent = lyrics_http_agent(6);
+    search_kugou_krc_candidates(&agent, &t, &a, None, Duration::from_secs(5))
+        .into_iter()
+        .take(8)
+        .map(|(id, key, song, singer, dur, _)| (format!("{id}:{key}"), song, singer, dur))
+        .collect()
+}
+
+pub(crate) fn kugou_fetch_krc_by_id(id_and_key: &str) -> Result<Version, String> {
+    let Some((id, key)) = id_and_key.split_once(':') else {
+        return Err("无效的酷狗歌词编号".into());
+    };
+    if id.is_empty()
+        || key.is_empty()
+        || !id.chars().all(|c| c.is_ascii_digit())
+        || !key.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Err("无效的酷狗歌词编号".into());
+    }
+    let agent = lyrics_http_agent(6);
+    download_kugou_krc(&agent, id, key, Duration::from_secs(6))
+        .ok_or_else(|| "未能解析酷狗 KRC 歌词".into())
+}
+
 pub(crate) fn kugou_lyrics(song: &Song, duration: Option<f64>) -> Vec<Version> {
     use base64::Engine as _;
     let title = clean_song_title(&song.title);
@@ -1862,84 +2466,32 @@ pub(crate) fn kugou_lyrics(song: &Song, duration: Option<f64>) -> Vec<Version> {
     if title.is_empty() {
         return Vec::new();
     }
-    let keyword = if artist.is_empty() {
-        title.clone()
-    } else {
-        format!("{title} - {artist}")
-    };
     let started = std::time::Instant::now();
-    let remaining = || Duration::from_millis(2400).saturating_sub(started.elapsed()).clamp(Duration::from_millis(1), Duration::from_millis(1250));
+    let remaining = || {
+        Duration::from_millis(3200)
+            .saturating_sub(started.elapsed())
+            .clamp(Duration::from_millis(1), Duration::from_millis(1600))
+    };
     let agent = lyrics_http_agent(5);
-    let mut candidate: Option<(i64, String)> = None;
+    let mut versions = Vec::new();
 
-    if let Ok(mut addr) = url::Url::parse("https://mobileservice.kugou.com/api/v3/search/song") {
-        addr.query_pairs_mut()
-            .append_pair("version", "9108")
-            .append_pair("plat", "0")
-            .append_pair("pagesize", "8")
-            .append_pair("showtype", "0")
-            .append_pair("keyword", &keyword);
-        if let Ok(mut resp) = agent.get(addr.as_str()).config().timeout_global(Some(remaining())).build().call() {
-            if let Ok(val) = resp.body_mut().with_config().limit(1_000_000).read_json::<Value>() {
-                if let Some(items) = val["data"]["info"].as_array() {
-                    for item in items {
-                        let item_dur = item["duration"].as_f64().unwrap_or(0.0);
-                        if let Some(d) = duration.filter(|d| *d > 0.0) {
-                            if (item_dur - d).abs() > 8.0 {
-                                continue;
-                            }
-                        }
-                        if let Some(hash) = item["hash"].as_str().filter(|h| !h.is_empty()) {
-                            if let Ok(mut saddr) = url::Url::parse("https://lyrics.kugou.com/search") {
-                                saddr
-                                    .query_pairs_mut()
-                                    .append_pair("ver", "1")
-                                    .append_pair("man", "yes")
-                                    .append_pair("client", "pc")
-                                    .append_pair("hash", hash);
-                                if let Ok(mut sresp) = agent.get(saddr.as_str()).config().timeout_global(Some(remaining())).build().call() {
-                                    if let Ok(sval) = sresp.body_mut().with_config().limit(1_000_000).read_json::<Value>() {
-                                        if let Some(first) = sval["candidates"].as_array().and_then(|a| a.first()) {
-                                            if let (Some(id), Some(key)) = (first["id"].as_i64(), first["accesskey"].as_str()) {
-                                                candidate = Some((id, key.to_owned()));
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    // 1. Primary: KuGou KRC word-by-word search & download
+    let krc_candidates = search_kugou_krc_candidates(&agent, &title, &artist, duration, remaining());
+    for (id, accesskey, _, _, _, score) in krc_candidates.iter().take(2) {
+        if *score < 0.35 && krc_candidates.len() > 1 {
+            continue;
+        }
+        if let Some(ver) = download_kugou_krc(&agent, id, accesskey, remaining()) {
+            versions.push(ver);
+            break;
         }
     }
-
-    if candidate.is_none() {
-        if let Ok(mut addr) = url::Url::parse("https://lyrics.kugou.com/search") {
-            {
-                let mut qp = addr.query_pairs_mut();
-                qp.append_pair("ver", "1")
-                    .append_pair("man", "yes")
-                    .append_pair("client", "pc")
-                    .append_pair("keyword", &keyword);
-                if let Some(d) = duration.filter(|d| d.is_finite() && *d > 0.0) {
-                    qp.append_pair("duration", &((d * 1000.0).round() as i64).to_string());
-                }
-            }
-            if let Ok(mut resp) = agent.get(addr.as_str()).config().timeout_global(Some(remaining())).build().call() {
-                if let Ok(val) = resp.body_mut().with_config().limit(1_000_000).read_json::<Value>() {
-                    if let Some(first) = val["candidates"].as_array().and_then(|a| a.first()) {
-                        if let (Some(id), Some(key)) = (first["id"].as_i64(), first["accesskey"].as_str()) {
-                            candidate = Some((id, key.to_owned()));
-                        }
-                    }
-                }
-            }
-        }
+    if !versions.is_empty() {
+        return versions;
     }
 
-    let Some((id, accesskey)) = candidate else {
+    // 2. Fallback: plain LRC from lyrics.kugou.com
+    let Some((id, accesskey, _, _, _, _)) = krc_candidates.into_iter().next() else {
         return Vec::new();
     };
     let Ok(mut daddr) = url::Url::parse("https://lyrics.kugou.com/download") else {
@@ -1951,12 +2503,23 @@ pub(crate) fn kugou_lyrics(song: &Song, duration: Option<f64>) -> Vec<Version> {
         .append_pair("charset", "utf8")
         .append_pair("client", "pc")
         .append_pair("ver", "1")
-        .append_pair("id", &id.to_string())
+        .append_pair("id", &id)
         .append_pair("accesskey", &accesskey);
-    let Ok(mut resp) = agent.get(daddr.as_str()).config().timeout_global(Some(remaining())).build().call() else {
+    let Ok(mut resp) = agent
+        .get(daddr.as_str())
+        .config()
+        .timeout_global(Some(remaining()))
+        .build()
+        .call()
+    else {
         return Vec::new();
     };
-    let Ok(val) = resp.body_mut().with_config().limit(1_000_000).read_json::<Value>() else {
+    let Ok(val) = resp
+        .body_mut()
+        .with_config()
+        .limit(1_000_000)
+        .read_json::<Value>()
+    else {
         return Vec::new();
     };
     let Some(encoded) = val["content"].as_str().filter(|s| !s.is_empty()) else {
@@ -1974,7 +2537,7 @@ pub(crate) fn kugou_lyrics(song: &Song, duration: Option<f64>) -> Vec<Version> {
     }
     vec![Version {
         id: "kugou:line".into(),
-        name: "KuGou · 逐行".into(),
+        name: "酷狗 · 逐行".into(),
         synced: true,
         lines,
     }]
@@ -2067,6 +2630,8 @@ pub(crate) fn map_source_key_to_version_id(key: &str) -> &str {
         "musixmatch:synced" => "musixmatch:line",
         "lrclib:synced" | "lrclib:direct" => "lrclib:line",
         "lrclib:plain" => "lrclib:text",
+        "amll" | "amll:ttml" => "amll:ttml",
+        "kugou" | "kugou:krc" => "kugou:krc",
         "youtube:native" => "youtube:text",
         other => other,
     }
@@ -2622,5 +3187,70 @@ mod tests {
         assert_eq!(ver.lines[0].words.len(), 3);
         assert!(ver.lines[0].words[0].end > ver.lines[0].words[0].start);
         assert_eq!(ver.lines[0].romanization, "Mugendai");
+    }
+
+    #[test]
+    fn decrypts_krc_zlib_and_parses_words_and_translation() {
+        use base64::Engine as _;
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write as _;
+
+        let lang_json = json!({
+            "content": [
+                { "type": 1, "lyricContent": [["你好世界"], ["再见"]] }
+            ]
+        });
+        let lang_b64 = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_vec(&lang_json).unwrap());
+        let plain_krc = format!(
+            "[ti:Test]\n[language:{lang_b64}]\n[1000,1500]<0,500,0>Hel<500,1000,0>lo\n[3000,1200]<0,1200,0>Bye\n"
+        );
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(plain_krc.as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut krc_buf = Vec::with_capacity(4 + compressed.len());
+        krc_buf.extend_from_slice(b"krc1");
+        for (i, b) in compressed.into_iter().enumerate() {
+            krc_buf.push(b ^ KRC_XOR_KEY[i % KRC_XOR_KEY.len()]);
+        }
+
+        let decoded = decode_krc_bytes(&krc_buf).unwrap();
+        let parsed = parse_krc(&decoded);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].text, "Hello");
+        assert_eq!(parsed[0].translation, "你好世界");
+        assert_eq!(parsed[0].words.len(), 2);
+        assert!((parsed[0].words[0].start - 1.0).abs() < 0.01);
+        assert!((parsed[0].words[1].start - 1.5).abs() < 0.01);
+        assert_eq!(parsed[1].text, "Bye");
+        assert_eq!(parsed[1].translation, "再见");
+    }
+
+    #[test]
+    fn matches_amll_jsonl_index_and_parses_inline_x_translation_and_x_roman() {
+        let jsonl = concat!(
+            r#"{"metadata":[["musicName",["夜に駆ける"]],["artists",["YOASOBI"]]],"rawLyricFile":"1001.ttml"}"#,
+            "\n",
+            r#"{"metadata":[["musicName",["Lemon"]],["artists",["米津玄師"]]],"rawLyricFile":"1002.ttml"}"#,
+            "\n"
+        );
+        let entries = parse_amll_jsonl(jsonl);
+        assert_eq!(entries.len(), 2);
+        let hits = match_amll_index(&entries, "夜に駆ける (Official Video)", "YOASOBI", 3);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1.raw_lyric_file, "1001.ttml");
+
+        let ttml = r#"
+        <tt><body><div>
+          <p begin="2.0s" end="5.0s"><span begin="2.0s" end="3.5s">夜に</span><span begin="3.5s" end="5.0s">駆ける</span><span ttm:role="x-translation">奔向夜晚</span><span ttm:role="x-roman">yoru ni kakeru</span></p>
+        </div></body></tt>
+        "#;
+        let parsed = parse_ttml(ttml);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].text, "夜に駆ける");
+        assert_eq!(parsed[0].translation, "奔向夜晚");
+        assert_eq!(parsed[0].romanization, "yoru ni kakeru");
+        assert_eq!(parsed[0].words.len(), 2);
     }
 }

@@ -48,6 +48,7 @@
     vocalMix = 0,
     songId = '',
     pitchShift = 0,
+    playbackSpeed = 1,
     initialPitchStudio = false,
     hasTitlebar = false,
     translate: t = (s: string) => s,
@@ -55,6 +56,7 @@
     onprev,
     onnext,
     onseek,
+    onkeytempo,
     ontoggleromanization,
     ontoggletranslation,
     ontogglekaraoke,
@@ -78,6 +80,7 @@
     vocalMix?: number;
     songId?: string;
     pitchShift?: number;
+    playbackSpeed?: number;
     initialPitchStudio?: boolean;
     hasTitlebar?: boolean;
     translate?: Translate;
@@ -85,6 +88,7 @@
     onprev: () => void;
     onnext: () => void;
     onseek: (sec: number) => void;
+    onkeytempo?: (pitch?: number, speed?: number) => void;
     ontoggleromanization?: () => void;
     ontoggletranslation?: () => void;
     ontogglekaraoke?: () => void;
@@ -536,11 +540,18 @@
       <KaraokeStudio
         {songId}
         {title}
+        {artist}
         {playing}
         {lyricFrame}
         {duration}
         {pitchShift}
+        {playbackSpeed}
+        {aiKaraokeActive}
+        {vocalMix}
         translate={t}
+        onseek={onseek}
+        onkeytempo={onkeytempo}
+        onvocalmix={onvocalmix}
         onrestart={() => onseek(0)}
         onclose={() => (pitchStudioOpen = false)}
       />

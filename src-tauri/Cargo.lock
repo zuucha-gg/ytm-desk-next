@@ -5583,12 +5583,13 @@ dependencies = [
 
 [[package]]
 name = "ytm-desk-next"
-version = "1.1.6"
+version = "1.1.7"
 dependencies = [
  "base64 0.21.7",
  "chrono",
  "discord-rich-presence",
  "fastrand",
+ "flate2",
  "image",
  "keyring",
  "libloading 0.8.9",

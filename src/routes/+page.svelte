@@ -541,6 +541,29 @@
     } catch (reason) { settingsMessage=String(reason); }
     finally { desktopBusy=false; }
   }
+  type DailyBetterLyricsVerifyResult = {
+    status: 'verified' | 'already_today' | 'skipped_offline' | 'disabled' | 'cooldown' | 'failed';
+    date: string | null;
+    message: string | null;
+    authorized: boolean;
+    expiresAtMs: number;
+  };
+  let betterLyricsCheckBusy = false;
+  async function runDailyBetterLyricsVerify(force = false) {
+    if (!isTauri() || isOffline || betterLyricsCheckBusy) return;
+    betterLyricsCheckBusy = true;
+    try {
+      const res = await invoke<DailyBetterLyricsVerifyResult>('ensure_daily_better_lyrics_verify', { force });
+      if (res) {
+        window.dispatchEvent(new CustomEvent('ytm-better-lyrics-updated', { detail: res }));
+        if (res.status === 'verified' && force) {
+          window.dispatchEvent(new CustomEvent('ytm-lyrics-refresh'));
+        }
+      }
+    } catch {} finally {
+      betterLyricsCheckBusy = false;
+    }
+  }
   async function setOfflineMode(enabled: boolean) {
     manualOfflineMode = enabled;
     if (desktop) {
@@ -3334,7 +3357,10 @@
     query.addEventListener('change',scheme);
     const onNetOnline = () => {
       isOnline = true;
-      if (!manualOfflineMode) showToast('网络已恢复连接');
+      if (!manualOfflineMode) {
+        showToast('网络已恢复连接');
+        void runDailyBetterLyricsVerify(false);
+      }
     };
     const onNetOffline = () => {
       isOnline = false;
@@ -3508,6 +3534,9 @@
     const onVis = () => {
       if (!document.hidden && windowBackground) windowBackground = false;
       wakeIfActive();
+      if (!document.hidden && !closed && !isOffline) {
+        void runDailyBetterLyricsVerify(false);
+      }
     };
     document.addEventListener('visibilitychange', onVis);
     let unlistenPower: (() => void) | undefined;
@@ -3531,6 +3560,12 @@
     const updateInitTimer = window.setTimeout(() => {
       if (!closed) void checkAppUpdateSilently();
     }, 4000);
+    const betterLyricsInitTimer = window.setTimeout(() => {
+      if (!closed && !isOffline) void runDailyBetterLyricsVerify(false);
+    }, 3500);
+    const betterLyricsDailyTimer = window.setInterval(() => {
+      if (!closed && !isOffline) void runDailyBetterLyricsVerify(false);
+    }, 60 * 60 * 1000);
     const updatePollTimer = window.setInterval(() => {
       if (!closed && !document.hidden) void checkAppUpdateSilently();
     }, 4 * 60 * 60 * 1000);
@@ -3556,6 +3591,8 @@
       closed = true;
       window.clearTimeout(timer);
       window.clearTimeout(updateInitTimer);
+      window.clearTimeout(betterLyricsInitTimer);
+      window.clearInterval(betterLyricsDailyTimer);
       window.clearInterval(updatePollTimer);
       window.clearTimeout(playlistInitTimer);
       window.clearInterval(playlistPollTimer);
@@ -5263,6 +5300,7 @@
       vocalMix={aiVocalMix}
       songId={currentSongId}
       pitchShift={playback.audioEffects?.pitch ?? 0}
+      playbackSpeed={playback.audioEffects?.speed ?? 1}
       initialPitchStudio={immersiveStartKaraoke}
       hasTitlebar={desktop?.preferences.systemTitlebar !== true && !theater && !miniMode}
       translate={t}
@@ -5270,6 +5308,12 @@
       onprev={() => void control({ type: 'previous' })}
       onnext={() => void control({ type: 'next' })}
       onseek={sec => void control({ type: 'seek', value: sec })}
+      onkeytempo={(pitch, speed) => {
+        if (!isTauri()) return;
+        void invoke<Snapshot>('karaoke_set_key_tempo', { pitch, speed })
+          .then(snap => { if (snap) updatePlayback(snap, false); })
+          .catch(() => {});
+      }}
       ontoggleromanization={() => changeLyricSettings({ ...lyricSettings, romanization: !lyricSettings.romanization })}
       ontoggletranslation={() => changeLyricSettings({ ...lyricSettings, translation: !lyricSettings.translation })}
       ontogglekaraoke={currentSongId ? () => void toggleAiKaraoke() : undefined}
