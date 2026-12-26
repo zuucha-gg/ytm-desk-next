@@ -15,7 +15,10 @@ const CREATE_URL: &str = "https://www.youtube.com/api/jnn/v1/Create";
 const GENERATE_IT_URL: &str = "https://www.youtube.com/api/jnn/v1/GenerateIT";
 const GOOGLE_API_KEY: &str = "AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw";
 const REQUEST_KEY: &str = "O43z0dpjhgX20SCx4KAo";
+#[cfg(target_os = "windows")]
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+#[cfg(not(target_os = "windows"))]
+const USER_AGENT: &str = crate::COMPAT_WEBVIEW_UA;
 
 const STREAM_ENGINE_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en"><head><title></title><script>
@@ -214,13 +217,13 @@ window.__ytmResolveTrack = function (reqId, videoId, sts, visitorData, sessionPo
         formats.push({
           url: solvedUrl,
           mimeType: mime,
-          itag: f.itag,
-          bitrate: f.bitrate,
-          averageBitrate: f.averageBitrate,
-          audioSampleRate: f.audioSampleRate,
-          audioChannels: f.audioChannels,
-          audioQuality: f.audioQuality,
-          contentLength: f.contentLength,
+          itag: f.itag ?? null,
+          bitrate: f.bitrate ?? 0,
+          averageBitrate: f.averageBitrate ?? null,
+          audioSampleRate: f.audioSampleRate ?? null,
+          audioChannels: f.audioChannels ?? null,
+          audioQuality: f.audioQuality || '',
+          contentLength: f.contentLength ?? null,
         });
       }
       window.__ytmRes[reqId] = {
@@ -327,13 +330,21 @@ fn parse_challenge(raw: &str) -> Option<Value> {
 }
 
 fn eval_json(win: &tauri::WebviewWindow, js: &str, timeout: Duration) -> Option<Value> {
+    let expr = js.trim().trim_end_matches(';');
+    let wrapped = format!(
+        "(() => {{ try {{ const __v = ({expr}); return __v === undefined ? 'null' : JSON.stringify(__v); }} catch (_) {{ return 'null'; }} }})()"
+    );
     let (tx, rx) = mpsc::channel();
-    win.eval_with_callback(js, move |raw| {
+    win.eval_with_callback(&wrapped, move |raw| {
         let _ = tx.send(raw);
     })
     .ok()?;
     let raw = rx.recv_timeout(timeout).ok()?;
-    serde_json::from_str(&raw).ok()
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    match parsed {
+        Value::String(inner) => serde_json::from_str(&inner).ok(),
+        other => Some(other),
+    }
 }
 
 fn mint_in_window(win: &tauri::WebviewWindow, identifier: &str) -> Option<String> {
@@ -594,7 +605,7 @@ fn bootstrap_engine(
         "stream_engine.ready",
         json!({
             "playerId": cfg.player_id,
-            "hasPoToken": !session.token.is_empty(),
+            "potReady": !session.token.is_empty(),
             "restoredSession": session.restored,
             "hasSapisid": has_sapisid,
             "elapsedMs": started.elapsed().as_millis() as u64,
@@ -702,7 +713,7 @@ pub(crate) fn resolve_web_remix_in_browser(
         "(() => {{ const r = window.__ytmRes[{id}]; if (r) {{ delete window.__ytmRes[{id}]; return r; }} return null; }})()",
         id = serde_json::to_string(&req_id).ok()?
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
         if let Some(val) = eval_json(&win, &poll_js, Duration::from_secs(1)) {
             if !val.is_null() {
@@ -711,6 +722,11 @@ pub(crate) fn resolve_web_remix_in_browser(
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+    crate::logger::log_event(
+        app,
+        "stream_engine.resolve_timeout",
+        json!({ "videoId": video_id, "potReady": !session.token.is_empty() }),
+    );
     None
 }
 

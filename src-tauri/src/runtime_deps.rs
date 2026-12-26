@@ -329,11 +329,14 @@ pub fn warm_async(app: AppHandle) {
                 "ytDlpAvailable": initial.yt_dlp_available,
             }),
         );
-        if !initial.vc_redist_x64 {
-            ensure_vc_redist_if_missing(&app);
-        }
-        if !initial.node_available {
-            let _ = ensure_node_exe(&app);
+        #[cfg(target_os = "windows")]
+        {
+            if !initial.vc_redist_x64 {
+                ensure_vc_redist_if_missing(&app);
+            }
+            if !initial.node_available {
+                let _ = ensure_node_exe(&app);
+            }
         }
     });
 }
@@ -345,6 +348,7 @@ pub async fn check_runtime_dependencies(
 ) -> Result<RuntimeStatus, String> {
     let install = auto_install.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
         if install {
             if !has_vc_redist_x64() {
                 ensure_vc_redist_if_missing(&app);
@@ -353,6 +357,8 @@ pub async fn check_runtime_dependencies(
                 let _ = ensure_node_exe(&app);
             }
         }
+        #[cfg(not(target_os = "windows"))]
+        let _ = install;
         Ok(inspect(&app))
     })
     .await

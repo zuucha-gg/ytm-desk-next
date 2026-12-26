@@ -106,11 +106,23 @@ struct Client {
     agent: &'static str,
     os: &'static str,
     os_version: &'static str,
+    device_make: &'static str,
     device: &'static str,
     origin: &'static str,
 }
 
-const FAST_CLIENTS: [Client; 2] = [
+const FAST_CLIENTS: [Client; 3] = [
+    Client {
+        name: "ANDROID_VR",
+        id: "28",
+        version: "1.61.48",
+        agent: "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        os: "Android",
+        os_version: "12L",
+        device_make: "Oculus",
+        device: "Quest 3",
+        origin: "https://www.youtube.com",
+    },
     Client {
         name: "VISIONOS",
         id: "101",
@@ -118,6 +130,7 @@ const FAST_CLIENTS: [Client; 2] = [
         agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
         os: "visionOS",
         os_version: "1.3.21O771",
+        device_make: "Apple",
         device: "RealityDevice14,1",
         origin: "https://www.youtube.com",
     },
@@ -128,6 +141,7 @@ const FAST_CLIENTS: [Client; 2] = [
         agent: "com.google.ios.youtube/20.48.5 (iPhone16,2; U; CPU iOS 18_6_2 like Mac OS X;)",
         os: "iPhone",
         os_version: "18.6.2.22G100",
+        device_make: "Apple",
         device: "iPhone16,2",
         origin: "https://www.youtube.com",
     },
@@ -141,6 +155,7 @@ const WEB_CLIENTS: [Client; 3] = [
         agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         os: "Windows",
         os_version: "10.0",
+        device_make: "",
         device: "",
         origin: "https://music.youtube.com",
     },
@@ -151,6 +166,7 @@ const WEB_CLIENTS: [Client; 3] = [
         agent: "Mozilla/5.0 (SMART-TV; LINUX; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/94.0.4606.31 Safari/537.36",
         os: "Tizen",
         os_version: "7.0",
+        device_make: "Samsung",
         device: "SmartTV",
         origin: "https://www.youtube.com",
     },
@@ -161,6 +177,7 @@ const WEB_CLIENTS: [Client; 3] = [
         agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         os: "Windows",
         os_version: "10.0",
+        device_make: "",
         device: "",
         origin: "https://www.youtube.com",
     },
@@ -467,6 +484,7 @@ fn pick_browser_audio(
     let signed_in = payload["signedIn"].as_bool().unwrap_or(false);
     let has_pot = payload["hasPot"].as_bool().unwrap_or(false);
     let verify_started = std::time::Instant::now();
+    let candidate_count = candidates.len();
     for (_bitrate, len, is_opus, row, url) in candidates {
         // Signed-in WEB_REMIX + BotGuard PoToken + Faraday n-transform is authoritative;
         // skip the extra 2s tail-range roundtrip so AudioRelay + libmpv start immediately.
@@ -481,13 +499,25 @@ fn pick_browser_audio(
                 client: "WEB_REMIX",
                 details: json!({
                     "signedIn": signed_in,
-                    "hasPot": has_pot,
+                    "potReady": has_pot,
                     "resolveMs": resolve_ms,
                     "verifyMs": verify_started.elapsed().as_millis() as u64,
                 }),
             });
         }
     }
+    crate::logger::log_event(
+        app,
+        "audio.web_remix.no_playable_format",
+        json!({
+            "videoId": id,
+            "rawFormats": rows.len(),
+            "candidates": candidate_count,
+            "signedIn": signed_in,
+            "potReady": has_pot,
+            "elapsedMs": resolve_ms,
+        }),
+    );
     None
 }
 
@@ -583,7 +613,7 @@ fn player_payload(
         "gl": "US"
     });
     if !client.device.is_empty() {
-        client_obj["deviceMake"] = json!("Apple");
+        client_obj["deviceMake"] = json!(client.device_make);
         client_obj["deviceModel"] = json!(client.device);
     }
     if let Some(v) = visitor.filter(|s| !s.is_empty()) {
@@ -864,8 +894,9 @@ fn range_available(agent: &ureq::Agent, url: &str, length: u64) -> bool {
 fn read_tail(agent: &ureq::Agent, url: &str, length: u64) -> Option<()> {
     let last = length.checked_sub(1)?;
     let start = length.saturating_sub(256);
+    let clean = crate::audio_relay::strip_range_param(url);
     let mut response = agent
-        .get(url)
+        .get(&clean)
         .header("Range", &format!("bytes={start}-{last}"))
         .header("Accept-Encoding", "identity")
         .call()

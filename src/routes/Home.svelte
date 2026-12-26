@@ -585,9 +585,49 @@
     }
   }
 
+  async function reloadGuestShelves() {
+    if (isOffline) return;
+    started.clear();
+    fetched = {};
+    remote = {};
+    errors = {};
+    nativeHome = [];
+    nativeExplore = [];
+    ready = false;
+    const id = requestId;
+    async function loadOne(explore: boolean) {
+      try {
+        const shelves = await invoke<Shelf[]>('browse_shelves', { explore });
+        if (id !== requestId) return;
+        if (explore) nativeExplore = shelves;
+        else nativeHome = shelves;
+        for (const shelf of shelves) {
+          const key = nativeKeys(shelf);
+          if (key && (!explore || !remote[key])) remote[key] = shelf.items;
+        }
+      } catch {}
+    }
+    await Promise.all([loadOne(false), loadOne(true)]);
+    if (id === requestId) ready = true;
+  }
+
   export function libraryChanged(rows: Card[], embedded: boolean) {
     library = rows.map(c => ({ ...c, kind: 'playlist', id: 'VL' + c.id }));
     accountShelves = [];
+    extraMixes = [];
+    fullMixes = [];
+    extraFeatured = [];
+    extraAlbums = [];
+    extraRecShelves = [];
+    releases = [];
+    fullReleases = [];
+    mixesViewOpen = false;
+    releasesViewOpen = false;
+    expanded = '';
+    activeMood = 'all';
+    exhausted = false;
+    accountContinuationsDone = false;
+    moreBatchIndex = 0;
     requestId++;
     homeStatus = '';
     if (embedded) {
@@ -597,6 +637,17 @@
         localStorage.setItem('account-home-enabled', '1');
       } catch {}
       void refreshAccount();
+    } else if (rows.length === 0) {
+      preferAccount = false;
+      showGuest = true;
+      snapshotTracks = {};
+      try {
+        localStorage.removeItem('account-home-enabled');
+      } catch {}
+      if (isTauri()) {
+        void invoke('save_offline_library_snapshot', { snapshot: { homeShelves: [], playlists: [] } }).catch(() => {});
+      }
+      void reloadGuestShelves();
     }
   }
 
