@@ -153,9 +153,15 @@ struct YtmCookies {
     meta: YtmSessionMeta,
 }
 
-static YTM_AUTH_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<Option<(YtmCookies, std::time::Instant)>>,
-> = std::sync::OnceLock::new();
+enum CachedYtmAuth {
+    Found(YtmCookies, std::time::Instant),
+    Empty(std::time::Instant),
+}
+
+static YTM_AUTH_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedYtmAuth>>> =
+    std::sync::OnceLock::new();
+static YTM_AUTH_PROBE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
 
 fn extract_ytcfg_str(html: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\":\"");
@@ -277,20 +283,66 @@ fn extract_cookies_from_window(win: &tauri::WebviewWindow) -> Option<YtmCookies>
     })
 }
 
-fn ytm_auth_session(app: &tauri::AppHandle, with_meta: bool) -> Option<(String, String, YtmSessionMeta)> {
-    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+fn has_open_account_window(app: &tauri::AppHandle) -> bool {
+    use tauri::Manager;
+    ["music-account", "account-home", "ytm-web", "account-collection"]
+        .iter()
+        .any(|label| app.get_webview_window(label).is_some())
+}
+
+fn check_cached_ytm_auth(
+    app: &tauri::AppHandle,
+    with_meta: bool,
+) -> Option<Option<(String, String, YtmSessionMeta)>> {
     let cache = YTM_AUTH_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(mut guard) = cache.lock() {
-        if let Some((cookies, fetched_at)) = guard.as_mut() {
-            if fetched_at.elapsed() < Duration::from_secs(900) {
-                if with_meta && cookies.meta.visitor_data.is_none() && cookies.meta.page_id.is_none() {
-                    cookies.meta = fetch_ytm_session_meta(&cookies.cookie);
-                }
-                let (c, a) = build_sapisid_auth(cookies)?;
-                return Some((c, a, cookies.meta.clone()));
+    let mut cached_found = None;
+    if let Ok(guard) = cache.lock() {
+        match guard.as_ref() {
+            Some(CachedYtmAuth::Found(cookies, fetched_at))
+                if fetched_at.elapsed() < Duration::from_secs(900) =>
+            {
+                cached_found = Some(cookies.clone());
             }
+            Some(CachedYtmAuth::Empty(checked_at))
+                if checked_at.elapsed() < Duration::from_secs(15)
+                    && !has_open_account_window(app) =>
+            {
+                return Some(None);
+            }
+            _ => {}
         }
     }
+    if let Some(mut cookies) = cached_found {
+        if with_meta && cookies.meta.visitor_data.is_none() && cookies.meta.page_id.is_none() {
+            cookies.meta = fetch_ytm_session_meta(&cookies.cookie);
+            if let Ok(mut guard) = cache.lock() {
+                if let Some(CachedYtmAuth::Found(existing, _)) = guard.as_mut() {
+                    existing.meta = cookies.meta.clone();
+                }
+            }
+        }
+        return Some(build_sapisid_auth(&cookies).map(|(c, a)| (c, a, cookies.meta)));
+    }
+    None
+}
+
+fn ytm_auth_session(app: &tauri::AppHandle, with_meta: bool) -> Option<(String, String, YtmSessionMeta)> {
+    use tauri::Manager;
+    if let Some(cached) = check_cached_ytm_auth(app, with_meta) {
+        return cached;
+    }
+
+    // Serialize probing so concurrent callers cannot close an in-flight `ytm-auth-probe`
+    // webview while another thread is calling `cookies_for_url()` on it.
+    let _probe_guard = YTM_AUTH_PROBE_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .ok()?;
+    if let Some(cached) = check_cached_ytm_auth(app, with_meta) {
+        return cached;
+    }
+
+    let cache = YTM_AUTH_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     for label in ["music-account", "account-home", "ytm-web", "account-collection", "main"] {
         if let Some(win) = app.get_webview_window(label) {
             if let Some(mut cookies) = extract_cookies_from_window(&win) {
@@ -300,51 +352,65 @@ fn ytm_auth_session(app: &tauri::AppHandle, with_meta: bool) -> Option<(String, 
                 let (c, a) = build_sapisid_auth(&cookies)?;
                 let meta = cookies.meta.clone();
                 if let Ok(mut guard) = cache.lock() {
-                    *guard = Some((cookies, std::time::Instant::now()));
+                    *guard = Some(CachedYtmAuth::Found(cookies, std::time::Instant::now()));
                 }
                 return Some((c, a, meta));
             }
         }
     }
-    // Probe persisted WebView2 `music-account` profile when no account window is open
-    let dir = app.path().app_local_data_dir().ok()?.join("music-account");
-    if !dir.is_dir() {
-        return None;
-    }
-    if let Some(old) = app.get_webview_window("ytm-auth-probe") {
-        let _ = old.close();
-    }
-    let url = "https://music.youtube.com/robots.txt".parse().ok()?;
-    let win = WebviewWindowBuilder::new(app, "ytm-auth-probe", WebviewUrl::External(url))
-        .visible(false)
-        .focused(false)
-        .data_directory(dir)
-        .on_navigation(|u| {
-            u.scheme() == "https"
-                && u.host_str()
-                    .is_some_and(|h| h == "music.youtube.com" || h.ends_with(".youtube.com"))
-        })
-        .build()
-        .ok()?;
-    let mut found = None;
-    for _ in 0..15 {
-        if let Some(cookies) = extract_cookies_from_window(&win) {
-            found = Some(cookies);
-            break;
+
+    // Probe persisted WebView2/WebKitGTK `music-account` profile when no account window is open.
+    // On macOS, WKWebView ignores `.data_directory()` and shares the default cookie store
+    // already checked above via `"main"`.
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+        if let Some(dir) = app.path().app_local_data_dir().ok().map(|d| d.join("music-account")) {
+            if dir.is_dir() {
+                if let Some(old) = app.get_webview_window("ytm-auth-probe") {
+                    let _ = old.close();
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                if let Ok(url) = "https://music.youtube.com/robots.txt".parse() {
+                    if let Ok(win) = WebviewWindowBuilder::new(app, "ytm-auth-probe", WebviewUrl::External(url))
+                        .visible(false)
+                        .focused(false)
+                        .data_directory(dir)
+                        .on_navigation(|u| {
+                            u.scheme() == "https"
+                                && u.host_str()
+                                    .is_some_and(|h| h == "music.youtube.com" || h.ends_with(".youtube.com"))
+                        })
+                        .build()
+                    {
+                        let mut found = None;
+                        for _ in 0..15 {
+                            if let Some(cookies) = extract_cookies_from_window(&win) {
+                                found = Some(cookies);
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        let _ = win.close();
+                        if let Some(mut cookies) = found {
+                            if with_meta {
+                                cookies.meta = fetch_ytm_session_meta(&cookies.cookie);
+                            }
+                            let (c, a) = build_sapisid_auth(&cookies)?;
+                            let meta = cookies.meta.clone();
+                            if let Ok(mut guard) = cache.lock() {
+                                *guard = Some(CachedYtmAuth::Found(cookies, std::time::Instant::now()));
+                            }
+                            return Some((c, a, meta));
+                        }
+                    }
+                }
+            }
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = win.close();
-    if let Some(mut cookies) = found {
-        if with_meta {
-            cookies.meta = fetch_ytm_session_meta(&cookies.cookie);
-        }
-        let (c, a) = build_sapisid_auth(&cookies)?;
-        let meta = cookies.meta.clone();
-        if let Ok(mut guard) = cache.lock() {
-            *guard = Some((cookies, std::time::Instant::now()));
-        }
-        return Some((c, a, meta));
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedYtmAuth::Empty(std::time::Instant::now()));
     }
     None
 }
@@ -497,10 +563,10 @@ pub async fn report_ytm_playback(app: tauri::AppHandle, video_id: String) -> Res
     if vid.len() != 11 || !vid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Ok(false);
     }
-    let Some((cookie, auth_hdr)) = ytm_auth_headers(&app) else {
-        return Ok(false);
-    };
     tauri::async_runtime::spawn_blocking(move || {
+        let Some((cookie, auth_hdr)) = ytm_auth_headers(&app) else {
+            return Ok(false);
+        };
         let mut builder = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(12)));
         if let Some(proxy_url) = crate::settings_tools::current_proxy() {
             if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
@@ -856,8 +922,8 @@ pub async fn search_suggestions_rich(app: tauri::AppHandle, query: String) -> Re
             items: vec![],
         });
     }
-    let auth = ytm_auth_headers(&app);
     tauri::async_runtime::spawn_blocking(move || {
+        let auth = ytm_auth_headers(&app);
         let payload = request_hl_authed("music/get_search_suggestions", json!({"input":query}), "en", auth.as_ref())?;
         let mut queries = Vec::new();
         visit(&payload, "searchSuggestionRenderer", &mut |row| {
@@ -1683,8 +1749,8 @@ pub async fn collection_details(
     {
         return Err("无效的合辑".into());
     }
-    let auth = ytm_auth_headers(&app);
     tauri::async_runtime::spawn_blocking(move || {
+        let auth = ytm_auth_headers(&app);
         let j = request_hl_authed("browse", json!({"browseId": &browse_id}), "zh-CN", auth.as_ref())
             .or_else(|_| request("browse", json!({"browseId": &browse_id})))?;
         let (mut details, header_artist) = collection_from_response_with_artist(&j);

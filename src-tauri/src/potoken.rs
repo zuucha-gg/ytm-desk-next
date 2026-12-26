@@ -394,12 +394,6 @@ fn ensure_engine_ready(
         }
     };
 
-    if !refresh_restored {
-        if let Some((win, session)) = active_session(app, &cfg.player_id) {
-            return Some((win, session, cfg));
-        }
-    }
-
     let _boot = boot_lock().lock().ok()?;
     if let Some((win, session)) = active_session(app, &cfg.player_id) {
         if !refresh_restored || !session.restored {
