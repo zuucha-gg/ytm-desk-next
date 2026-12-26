@@ -168,6 +168,7 @@ pub fn run() {
                 mobile_login::account_home,
                 mobile_login::account_collection,
                 mobile_login::mobile_library,
+                mobile_login::mobile_logout,
                 mobile_login::open_ytm_web_player,
                 browser_sync::browser_library,
                 browser_sync::show_extension,

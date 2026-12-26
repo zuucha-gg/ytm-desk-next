@@ -348,3 +348,56 @@ pub async fn open_ytm_web_player(app: AppHandle, video_id: Option<String>) -> Re
     crate::logger::log_event(&app, "ytm_web.open", serde_json::json!({}));
     Ok(())
 }
+
+#[tauri::command]
+pub async fn mobile_logout(app: AppHandle) -> Result<(), String> {
+    use tauri::Emitter;
+    for label in [
+        "music-account",
+        "account-feed",
+        "account-mixes",
+        "account-library",
+        "account-collection",
+        "ytm-web",
+        "botguard-minter",
+        "ytm-auth-probe",
+    ] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.close();
+        }
+    }
+    if let Some(main_win) = app.get_webview_window("main") {
+        if let Ok(cookies) = main_win.cookies() {
+            for cookie in cookies {
+                let dom = cookie.domain().unwrap_or_default().trim_start_matches('.');
+                if dom == "youtube.com"
+                    || dom.ends_with(".youtube.com")
+                    || dom == "google.com"
+                    || dom.ends_with(".google.com")
+                    || dom == "googleusercontent.com"
+                    || dom.ends_with(".googleusercontent.com")
+                    || dom == "ytimg.com"
+                    || dom.ends_with(".ytimg.com")
+                {
+                    let _ = main_win.delete_cookie(cookie);
+                }
+            }
+        }
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(dir) = app.path().app_local_data_dir() {
+            let _ = std::fs::remove_dir_all(dir.join("music-account"));
+            let _ = std::fs::remove_file(dir.join("account-profile.json"));
+        }
+        crate::discovery::clear_auth_cache();
+        crate::potoken::clear_session(&app);
+        let _ = app.emit(
+            "account-profile-updated",
+            crate::account::AccountProfile::default(),
+        );
+        crate::logger::log_event(&app, "account.mobile_logout", serde_json::json!({}));
+        Ok(())
+    })
+    .await
+    .map_err(|_| "退出登录中断".to_string())?
+}

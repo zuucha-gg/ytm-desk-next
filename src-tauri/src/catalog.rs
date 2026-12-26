@@ -492,24 +492,27 @@ fn run_ytdlp_with_timeout(
 }
 
 fn resolve_url(tools: &std::path::Path, id: &str) -> Option<String> {
-    let mut command = std::process::Command::new(tools.join("yt-dlp.exe"));
-    crate::hide_console_window(&mut command)
-        .args([
-            "--ignore-config",
-            "--no-playlist",
-            "--no-warnings",
-            "--check-formats",
-            "--socket-timeout",
-            "4",
-            "--retries",
-            "0",
-            "--extractor-retries",
-            "0",
-            "--extractor-args",
-            "youtube:skip=hls,dash",
-            "--js-runtimes",
-        ])
-        .arg(format!("quickjs:{}", tools.join("qjs.exe").display()));
+    let (ytdlp_bin, qjs_bin) = resolve_ytdlp_command(tools)?;
+    let mut command = std::process::Command::new(ytdlp_bin);
+    crate::hide_console_window(&mut command).args([
+        "--ignore-config",
+        "--no-playlist",
+        "--no-warnings",
+        "--check-formats",
+        "--socket-timeout",
+        "4",
+        "--retries",
+        "0",
+        "--extractor-retries",
+        "0",
+        "--extractor-args",
+        "youtube:skip=hls,dash",
+    ]);
+    if let Some(qjs) = qjs_bin {
+        command
+            .arg("--js-runtimes")
+            .arg(format!("quickjs:{}", qjs.display()));
+    }
     if let Some(proxy) = crate::settings_tools::current_proxy() {
         command.args(["--proxy", &proxy]);
     }
@@ -631,7 +634,31 @@ pub(crate) fn download_for_playback(
     id: &str,
     stream: Option<&str>,
 ) -> Result<PathBuf, String> {
-    prepare_song(&app.state::<OnlineCache>(), audio_tools(app)?, id, stream)
+    let cache = app.state::<OnlineCache>();
+    let tools = audio_tools(app)?;
+    match prepare_song(&cache, tools.clone(), id, stream) {
+        Ok(path) => Ok(path),
+        Err(first_err) => {
+            // If a cached stream URL went stale (e.g. 403/redirect expiry) and no external
+            // yt-dlp binary is available (common on macOS/Linux), clear cache and resolve once fresh.
+            if stream.is_some() {
+                clear_resolved_audio(app, id);
+                if let Some(fresh) = resolved_audio(app, id)
+                    .filter(|s| !s.is_hls && !s.is_opus)
+                {
+                    if let Ok(path) = prepare_song(&cache, tools, id, Some(fresh.url.as_str())) {
+                        return Ok(path);
+                    }
+                }
+            }
+            crate::logger::log_event(
+                app,
+                "audio.download_failed",
+                json!({ "videoId": id, "hadStream": stream.is_some(), "err": first_err }),
+            );
+            Err(first_err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -647,9 +674,7 @@ pub async fn prefetch_online_song(app: AppHandle, id: String) -> Result<(), Stri
         let Ok(_slot) = cache.prefetching.try_lock() else {
             return Ok(());
         };
-        if (audio_host(&app).is_some() || preferred_mpv(&app).is_some())
-            && cached_disk_audio(&app, &id).is_none()
-        {
+        if cached_disk_audio(&app, &id).is_none() {
             let _ = resolved_audio_inner(&app, &id, false);
         }
         Ok(())
@@ -670,6 +695,34 @@ pub(crate) fn prefetch_track_url_async(app: &AppHandle, id: String) {
     tauri::async_runtime::spawn_blocking(move || {
         let _ = resolved_audio_inner(&app, &id, false);
     });
+}
+
+fn resolve_ytdlp_command(tools: &std::path::Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    #[cfg(target_os = "windows")]
+    {
+        let exe = tools.join("yt-dlp.exe");
+        let qjs = tools.join("qjs.exe");
+        exe.is_file().then_some((exe, qjs.is_file().then_some(qjs)))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        for candidate in [
+            tools.join("yt-dlp"),
+            PathBuf::from("/opt/homebrew/bin/yt-dlp"),
+            PathBuf::from("/usr/local/bin/yt-dlp"),
+            PathBuf::from("/usr/bin/yt-dlp"),
+        ] {
+            if candidate.is_file() {
+                return Some((candidate, None));
+            }
+        }
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("yt-dlp"))
+                .find(|p| p.is_file())
+                .map(|p| (p, None))
+        })
+    }
 }
 
 fn prepare_song(
@@ -694,10 +747,17 @@ fn prepare_song(
         prune_audio_cache(&cache.directory);
         return Ok(path);
     }
+    let Some((ytdlp_bin, qjs_bin)) = resolve_ytdlp_command(&tools) else {
+        return Err(if stream.is_some() {
+            "音频流下载失败，请检查网络或代理设置后重试".into()
+        } else {
+            "未能解析音频播放地址，请检查网络或代理设置后重试".into()
+        });
+    };
     let attempt = |retry| {
         // A refreshed URL must never resume bytes from the rejected transfer.
         let staging = tempfile::tempdir_in(&cache.directory).map_err(|e| e.to_string())?;
-        let mut command = std::process::Command::new(tools.join("yt-dlp.exe"));
+        let mut command = std::process::Command::new(&ytdlp_bin);
         crate::hide_console_window(&mut command)
             .current_dir(staging.path())
             .args([
@@ -709,9 +769,12 @@ fn prepare_song(
                 "12",
                 "--retries",
                 "2",
-                "--js-runtimes",
-            ])
-            .arg(format!("quickjs:{}", tools.join("qjs.exe").display()));
+            ]);
+        if let Some(qjs) = &qjs_bin {
+            command
+                .arg("--js-runtimes")
+                .arg(format!("quickjs:{}", qjs.display()));
+        }
         if retry {
             command.arg("--check-formats");
         }
@@ -748,50 +811,156 @@ fn prepare_song(
 }
 
 fn save_resolved_audio(url: &str, path: &std::path::Path) -> Option<()> {
+    use std::io::{Read, Write};
+    const CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+    const MAX_AUDIO_BYTES: u64 = 128 * 1024 * 1024;
+
+    let original_url = crate::audio_relay::strip_range_param(url);
+    crate::audio_source::validated_url(&original_url)?;
+
     let mut builder = ureq::Agent::config_builder()
         .max_redirects(0)
-        .timeout_connect(Some(Duration::from_secs(3)))
-        .timeout_recv_response(Some(Duration::from_secs(4)))
-        .timeout_recv_body(Some(Duration::from_secs(20)));
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(6)))
+        .timeout_recv_response(Some(Duration::from_secs(10)))
+        .timeout_recv_body(Some(Duration::from_secs(30)));
     if let Some(proxy_url) = crate::settings_tools::current_proxy() {
         if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
             builder = builder.proxy(Some(proxy));
         }
     }
     let agent: ureq::Agent = builder.build().into();
-    let mut response = agent.get(url).header("Range", "bytes=0-").call().ok()?;
-    let mime = response.headers().get("content-type")?.to_str().ok()?;
-    if !matches!(response.status().as_u16(), 200 | 206) || mime.split(';').next()? != "audio/mp4" {
-        return None;
-    }
-    let length: u64 = response
-        .headers()
-        .get("content-length")?
-        .to_str()
-        .ok()?
-        .parse()
-        .ok()?;
-    if !(12..=64 * 1024 * 1024).contains(&length) {
-        return None;
-    }
-    if response.status() == 206 {
-        let expected = format!("bytes 0-{}/{length}", length - 1);
-        if response.headers().get("content-range")?.to_str().ok()? != expected {
-            return None;
+    let mut effective_url = original_url.clone();
+
+    let mut fetch_range = |first: u64, last: u64| -> Option<(u64, Vec<u8>)> {
+        let delays_ms = [0u64, 200, 600];
+        for (attempt, delay) in delays_ms.into_iter().enumerate() {
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            if attempt >= 2 {
+                effective_url = original_url.clone();
+            }
+            let mut current = effective_url.clone();
+            let mut resp_opt = None;
+            for _ in 0..5 {
+                let Ok(resp) = agent
+                    .get(&current)
+                    .header("Range", &format!("bytes={first}-{last}"))
+                    .header("Accept-Encoding", "identity")
+                    .call()
+                else {
+                    break;
+                };
+                let status = resp.status().as_u16();
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+                        break;
+                    };
+                    let next = crate::audio_relay::strip_range_param(loc.trim());
+                    if crate::audio_source::validated_url(&next).is_none() {
+                        break;
+                    }
+                    effective_url = next.clone();
+                    current = next;
+                    continue;
+                }
+                resp_opt = Some(resp);
+                break;
+            }
+            let Some(mut resp) = resp_opt else {
+                continue;
+            };
+            let status = resp.status().as_u16();
+            let Some(mime) = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(';').next())
+            else {
+                continue;
+            };
+            if mime != "audio/mp4" {
+                continue;
+            }
+            let (total_len, expected_bytes) = if status == 206 {
+                let Some(range) = resp
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("bytes "))
+                else {
+                    continue;
+                };
+                let Some((span, total_str)) = range.split_once('/') else {
+                    continue;
+                };
+                let Some((start_str, end_str)) = span.split_once('-') else {
+                    continue;
+                };
+                let (Ok(total), Ok(r_start), Ok(r_end)) = (
+                    total_str.parse::<u64>(),
+                    start_str.parse::<u64>(),
+                    end_str.parse::<u64>(),
+                ) else {
+                    continue;
+                };
+                if !(12..=MAX_AUDIO_BYTES).contains(&total)
+                    || r_start != first
+                    || r_end < r_start
+                    || r_end >= total
+                {
+                    continue;
+                }
+                (total, r_end - r_start + 1)
+            } else if status == 200 && first == 0 {
+                let Some(total) = resp
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                if !(12..=MAX_AUDIO_BYTES).contains(&total) {
+                    continue;
+                }
+                (total, total)
+            } else {
+                continue;
+            };
+            let mut buf = Vec::with_capacity((expected_bytes as usize).min(CHUNK_SIZE as usize));
+            if resp
+                .body_mut()
+                .as_reader()
+                .take(expected_bytes + 1)
+                .read_to_end(&mut buf)
+                .is_ok()
+                && buf.len() as u64 == expected_bytes
+            {
+                return Some((total_len, buf));
+            }
         }
-    }
-    use std::io::{Read, Write};
-    let mut input = response.body_mut().as_reader();
-    let mut header = [0; 12];
-    input.read_exact(&mut header).ok()?;
-    if &header[4..8] != b"ftyp" {
+        None
+    };
+
+    let (total_len, first_chunk) = fetch_range(0, CHUNK_SIZE - 1)?;
+    if first_chunk.len() < 12 || &first_chunk[4..8] != b"ftyp" {
         return None;
     }
     let mut temp = tempfile::NamedTempFile::new_in(path.parent()?).ok()?;
-    temp.write_all(&header).ok()?;
-    if std::io::copy(&mut input.take(length - 12 + 1), &mut temp).ok()? != length - 12 {
-        return None;
+    temp.write_all(&first_chunk).ok()?;
+    let mut offset = first_chunk.len() as u64;
+    while offset < total_len {
+        let last = (offset + CHUNK_SIZE - 1).min(total_len - 1);
+        let (chunk_total, chunk) = fetch_range(offset, last)?;
+        if chunk_total != total_len || chunk.is_empty() {
+            return None;
+        }
+        temp.write_all(&chunk).ok()?;
+        offset += chunk.len() as u64;
     }
+    temp.flush().ok()?;
     temp.persist(path).ok()?;
     Some(())
 }

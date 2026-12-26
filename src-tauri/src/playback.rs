@@ -934,7 +934,7 @@ impl Player {
                 return Err("离线模式下仅可播放已下载或已缓存的本地歌曲".into());
             }
             let stream = crate::catalog::resolved_audio(app, &song.id);
-            if allow_stream {
+            if allow_stream && (mpv.is_some() || helper.is_some()) {
                 if let Some(resolved) = &stream {
                     if mpv.is_some()
                         && self.outgoing.is_none()

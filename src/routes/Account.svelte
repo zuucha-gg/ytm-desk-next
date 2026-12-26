@@ -301,6 +301,27 @@
     });
   }
 
+  function logoutMobile() {
+    if (!window.confirm(t('确定退出当前 YouTube Music 登录状态并清除本地已同步歌单吗？'))) return;
+    return run(async () => {
+      await invoke('mobile_logout');
+      browserLists = [];
+      browserTracks = [];
+      active = null;
+      filterText = '';
+      alias = '';
+      try {
+        for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith('browser-library:')) localStorage.removeItem(k);
+        }
+      } catch {}
+      onprofile?.({ name: '', avatar: '' });
+      onlibrary([], false);
+      message = '已退出 YouTube Music 账号';
+    });
+  }
+
   const shownBrowserItems = $derived.by(() => {
     const raw = active ? browserTracks : browserLists;
     const q = filterText.trim().toLowerCase();
@@ -398,6 +419,12 @@
           {t(active ? '同步私密歌单曲目' : browserLists.length ? '重新登录 / 同步歌单' : '登录 YouTube Music 并同步')}
         </span>
       </button>
+      {#if browserLists.length > 0 || accountProfile?.name || accountProfile?.avatar}
+        <button class="acc-btn danger" disabled={busy} onclick={logoutMobile} title={t('退出登录')}>
+          <LogOut size={15} />
+          <span>{t('退出登录')}</span>
+        </button>
+      {/if}
     </div>
   </header>
 
