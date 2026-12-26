@@ -16,7 +16,7 @@ pub async fn mobile_library(app: AppHandle, playlist: Option<String>) -> Result<
     };
     let mut login = url::Url::parse("https://accounts.google.com/ServiceLogin").unwrap();
     login.query_pairs_mut().append_pair("continue", &page);
-    let win = WebviewWindowBuilder::new(&app, "music-account", WebviewUrl::External(login))
+    let mut builder = WebviewWindowBuilder::new(&app, "music-account", WebviewUrl::External(login))
         .title("YTM Desk · 登录后在音乐库点击「完成并返回」")
         .inner_size(900., 700.)
         .data_directory(
@@ -33,9 +33,12 @@ pub async fn mobile_library(app: AppHandle, playlist: Option<String>) -> Result<
                         || h == "youtube.com"
                         || h.ends_with(".youtube.com")
                 })
-        })
-        .build()
-        .map_err(|e| e.to_string())?;
+        });
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder = builder.user_agent(crate::COMPAT_WEBVIEW_UA);
+    }
+    let win = builder.build().map_err(|e| e.to_string())?;
     let collect = include_str!("../browser-sync/collect.js");
     let script = format!(
         r#"(()=>{{
@@ -79,6 +82,10 @@ pub async fn mobile_library(app: AppHandle, playlist: Option<String>) -> Result<
                                 if !p_avatar.is_empty() || !p_name.is_empty() {
                                     let _ = crate::account::save_profile(&app_handle, p_name, p_avatar);
                                 }
+                                if let Ok(dir) = app_handle.path().app_local_data_dir() {
+                                    let _ = std::fs::create_dir_all(dir.join("music-account"));
+                                }
+                                crate::discovery::clear_auth_cache();
                                 let _ = win.close();
                                 return Ok(items);
                             }
@@ -146,13 +153,16 @@ pub async fn account_home(
     } else if more_after.is_some() {
         return Err("账号首页已关闭，请先刷新推荐".into());
     } else {
-        WebviewWindowBuilder::new(&app, label, WebviewUrl::External(url.parse().unwrap()))
+        let mut builder = WebviewWindowBuilder::new(&app, label, WebviewUrl::External(url.parse().unwrap()))
             .visible(false)
             .focused(false)
             .data_directory(directory)
-            .on_navigation(|u| u.scheme() == "https" && u.host_str() == Some("music.youtube.com"))
-            .build()
-            .map_err(|e| e.to_string())?
+            .on_navigation(|u| u.scheme() == "https" && u.host_str() == Some("music.youtube.com"));
+        #[cfg(not(target_os = "windows"))]
+        {
+            builder = builder.user_agent(crate::COMPAT_WEBVIEW_UA);
+        }
+        builder.build().map_err(|e| e.to_string())?
     };
     tauri::async_runtime::spawn_blocking(move || {
         let deadline = Instant::now() + Duration::from_secs(if more_after.is_some() { 10 } else { 18 });
@@ -252,13 +262,16 @@ pub async fn account_collection(app: AppHandle, id: String) -> Result<Vec<crate:
         window.navigate(url.parse().map_err(|_| "无效链接".to_string())?).map_err(|e| e.to_string())?;
         window
     } else {
-        WebviewWindowBuilder::new(&app, "account-collection", WebviewUrl::External(url.parse().map_err(|_| "无效链接".to_string())?))
+        let mut builder = WebviewWindowBuilder::new(&app, "account-collection", WebviewUrl::External(url.parse().map_err(|_| "无效链接".to_string())?))
             .visible(false)
             .focused(false)
             .data_directory(directory)
-            .on_navigation(|u| u.scheme() == "https" && u.host_str() == Some("music.youtube.com"))
-            .build()
-            .map_err(|e| e.to_string())?
+            .on_navigation(|u| u.scheme() == "https" && u.host_str() == Some("music.youtube.com"));
+        #[cfg(not(target_os = "windows"))]
+        {
+            builder = builder.user_agent(crate::COMPAT_WEBVIEW_UA);
+        }
+        builder.build().map_err(|e| e.to_string())?
     };
     tauri::async_runtime::spawn_blocking(move || {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -310,7 +323,8 @@ pub async fn open_ytm_web_player(app: AppHandle, video_id: Option<String>) -> Re
         .app_local_data_dir()
         .map_err(|e| e.to_string())?
         .join("music-account");
-    WebviewWindowBuilder::new(&app, "ytm-web", WebviewUrl::External(target.parse().unwrap()))
+    let _ = std::fs::create_dir_all(&directory);
+    let mut builder = WebviewWindowBuilder::new(&app, "ytm-web", WebviewUrl::External(target.parse().unwrap()))
         .title("YouTube Music 官网播放与互动 (MV / 点赞 / 历史同步)")
         .inner_size(1100.0, 740.0)
         .center()
@@ -324,9 +338,13 @@ pub async fn open_ytm_web_player(app: AppHandle, video_id: Option<String>) -> Re
                         || h.ends_with(".youtube.com")
                         || h == "youtu.be"
                 })
-        })
-        .build()
-        .map_err(|e| e.to_string())?;
+        });
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder = builder.user_agent(crate::COMPAT_WEBVIEW_UA);
+    }
+    builder.build().map_err(|e| e.to_string())?;
+    crate::discovery::clear_auth_cache();
     crate::logger::log_event(&app, "ytm_web.open", serde_json::json!({}));
     Ok(())
 }

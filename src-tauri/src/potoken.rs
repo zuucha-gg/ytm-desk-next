@@ -483,7 +483,7 @@ fn bootstrap_engine(
             return None;
         }
     };
-    let win = match WebviewWindowBuilder::new(
+    let mut builder = WebviewWindowBuilder::new(
         app,
         "botguard-minter",
         WebviewUrl::External("https://music.youtube.com/robots.txt".parse().unwrap()),
@@ -494,9 +494,13 @@ fn bootstrap_engine(
     .on_navigation(|u| {
         u.scheme() == "https"
             && u.host_str()
-                .is_some_and(|h| h == "music.youtube.com" || h == "www.youtube.com" || h.ends_with(".youtube.com"))
-    })
-    .build()
+                .is_some_and(|h| h == "music.youtube.com" || h.ends_with(".youtube.com") || h == "www.youtube.com")
+    });
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder = builder.user_agent(crate::COMPAT_WEBVIEW_UA);
+    }
+    let win = match builder.build()
     {
         Ok(w) => w,
         Err(e) => {

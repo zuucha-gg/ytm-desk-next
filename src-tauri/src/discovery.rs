@@ -163,6 +163,14 @@ static YTM_AUTH_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedYtmAuth
 static YTM_AUTH_PROBE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 
+pub(crate) fn clear_auth_cache() {
+    if let Some(cache) = YTM_AUTH_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = None;
+        }
+    }
+}
+
 fn extract_ytcfg_str(html: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\":\"");
     let start = html.find(&needle)? + needle.len();

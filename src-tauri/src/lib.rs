@@ -43,6 +43,9 @@ use playback::{Command, Playback, Snapshot};
 use std::path::PathBuf;
 use tauri::State;
 
+#[cfg(not(target_os = "windows"))]
+pub(crate) const COMPAT_WEBVIEW_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15";
+
 #[inline]
 pub(crate) fn hide_console_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
     #[cfg(target_os = "windows")]
