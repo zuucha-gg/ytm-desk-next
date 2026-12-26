@@ -113,6 +113,8 @@ jobs:
         run: npm run build
 
       - name: Build Tauri macOS bundle (.dmg)
+        env:
+          APPLE_SIGNING_IDENTITY: '-'
         run: npx tauri build --target ${{ matrix.target }} --bundles dmg --ci
 
       - name: Upload macOS artifact
