@@ -1048,6 +1048,18 @@
     void listen<{ name: string; avatar: string }>('account-profile-updated', ev => {
       if (ev.payload) accountProfile = ev.payload;
     }).then(fn => { unlistenProfile = fn; });
+    window.addEventListener('ytm-account-reset', () => {
+      clearTimeout(historySaveTimer);
+      history = [];
+      favorites = [];
+      try {
+        localStorage.removeItem('listening-history');
+        localStorage.removeItem('desktop-favorites');
+        localStorage.removeItem('next-home-shortcuts');
+        localStorage.removeItem('home-shortcuts-v1');
+      } catch {}
+      loadSidebarPlaylists();
+    });
     let unlistenEnrich: (() => void) | undefined;
     void listen<{ key: string; lines: LyricLine[]; sources: string[]; note: string }>('lyrics-enrich-progress', ev => {
       const p = ev.payload;

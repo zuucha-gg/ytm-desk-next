@@ -122,6 +122,20 @@ pub async fn account_home(
     if !directory.exists() {
         return Ok(vec![]);
     }
+    // macOS WKWebView shares one cookie store; without a live session cookie the embedded
+    // YouTube Music page would just render guest content, so report "not signed in".
+    #[cfg(target_os = "macos")]
+    {
+        let probe_app = app.clone();
+        let signed_in = tauri::async_runtime::spawn_blocking(move || {
+            crate::discovery::shared_store_has_session(&probe_app)
+        })
+        .await
+        .unwrap_or(false);
+        if !signed_in {
+            return Ok(vec![]);
+        }
+    }
     let mixes = mixes.unwrap_or(false);
     let (label, url) = match library.as_deref() {
         Some("playlists") => (
@@ -364,6 +378,51 @@ pub async fn mobile_logout(app: AppHandle) -> Result<(), String> {
     ] {
         if let Some(win) = app.get_webview_window(label) {
             let _ = win.close();
+        }
+    }
+    // Invalidate the session server-side and let Google expire its own cookies. Plain cookie
+    // deletion alone can miss HttpOnly/partitioned entries in the shared WKWebView store.
+    {
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+        if let Some(old) = app.get_webview_window("account-logout") {
+            let _ = old.close();
+        }
+        let url = "https://accounts.google.com/Logout?continue=https%3A%2F%2Fmusic.youtube.com%2F";
+        let mut builder = WebviewWindowBuilder::new(
+            &app,
+            "account-logout",
+            WebviewUrl::External(url.parse().map_err(|_| "无效链接".to_string())?),
+        )
+        .visible(false)
+        .focused(false)
+        .on_navigation(|u| {
+            u.scheme() == "https"
+                && u.host_str().is_some_and(|h| {
+                    h == "google.com"
+                        || h.ends_with(".google.com")
+                        || h == "youtube.com"
+                        || h.ends_with(".youtube.com")
+                })
+        });
+        #[cfg(not(target_os = "windows"))]
+        {
+            builder = builder.user_agent(crate::COMPAT_WEBVIEW_UA);
+        }
+        if builder.build().is_ok() {
+            let wait_app = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                std::thread::sleep(Duration::from_millis(2500));
+                for _ in 0..10 {
+                    if !crate::discovery::shared_store_has_session(&wait_app) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            })
+            .await;
+            if let Some(win) = app.get_webview_window("account-logout") {
+                let _ = win.close();
+            }
         }
     }
     if let Some(main_win) = app.get_webview_window("main") {

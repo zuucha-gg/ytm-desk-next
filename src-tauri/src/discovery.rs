@@ -291,6 +291,15 @@ fn extract_cookies_from_window(win: &tauri::WebviewWindow) -> Option<YtmCookies>
     })
 }
 
+/// True when the shared (default) cookie store still holds a signed-in YouTube/Google session.
+/// Only meaningful on macOS/Linux-style shared stores where account webviews reuse `main`'s cookies.
+pub(crate) fn shared_store_has_session(app: &tauri::AppHandle) -> bool {
+    use tauri::Manager;
+    app.get_webview_window("main")
+        .and_then(|win| extract_cookies_from_window(&win))
+        .is_some()
+}
+
 fn has_open_account_window(app: &tauri::AppHandle) -> bool {
     use tauri::Manager;
     ["music-account", "account-home", "ytm-web", "account-collection"]

@@ -320,6 +320,7 @@
         }
       } catch {}
       onprofile?.({ name: '', avatar: '' });
+      window.dispatchEvent(new CustomEvent('ytm-account-reset'));
       onlibrary([], false);
       message = '已退出 YouTube Music 账号';
     });
