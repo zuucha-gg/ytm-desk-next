@@ -29,7 +29,7 @@
   import { getVersion } from '@tauri-apps/api/app';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { open } from '@tauri-apps/plugin-dialog';
-  import { ArrowDown, ArrowUp, AudioLines, BarChart3, Captions, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Compass, Copy, Download, ExternalLink, EyeOff, Heart, History, House, Info, Languages, Library, Link2, ListMusic, LocateFixed, Maximize2, MessageSquareText, MicVocal, Minus, Minimize2, Music2, PanelTop, Pause, PictureInPicture2, Play, Plus, Radio, Repeat, Repeat1, RotateCw, Search, Shuffle, SkipBack, SkipForward, SlidersHorizontal, Smartphone, Sparkles, Square, ThumbsUp, Timer, Type, UserRound, Users, Video, Volume1, Volume2, VolumeX, Wifi, WifiOff, X } from '@lucide/svelte';
+  import { ArrowDown, ArrowUp, AudioLines, BarChart3, Captions, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Compass, Copy, Download, ExternalLink, EyeOff, Flame, Heart, History, House, Info, Languages, Library, Link2, ListMusic, LocateFixed, Maximize2, MessageSquareText, MicVocal, Minus, Minimize2, Music2, PanelTop, Pause, PictureInPicture2, Play, Plus, Radio, Repeat, Repeat1, RotateCw, Search, Shuffle, SkipBack, SkipForward, SlidersHorizontal, Smartphone, Sparkles, Square, ThumbsUp, Timer, Type, UserRound, Users, Video, Volume1, Volume2, VolumeX, Wifi, WifiOff, X } from '@lucide/svelte';
   import { onMount, tick, untrack } from 'svelte';
 
   type Snapshot = {
@@ -4053,6 +4053,49 @@
     }
   }
 
+  let bestPartBusy = $state(false);
+  async function jumpToBestPart() {
+    const song = playback.currentSong;
+    if (!song || bestPartBusy) return;
+    bestPartBusy = true;
+    try {
+      let sec: number | null = null;
+      if (isTauri() && /^[\w-]{11}$/.test(song.id) && !isOffline) {
+        sec = await invoke<number | null>('track_best_part', { videoId: song.id }).catch(() => null);
+      }
+      const total = duration > 0 ? duration : 0;
+      const target = sec !== null && sec > 2 && (!total || sec < total - 5)
+        ? sec
+        : total > 20 ? Math.round(total * 0.32) : 0;
+      if (target > 0) {
+        await control({ type: 'seek', value: target });
+        showToast(t('已跳至高潮片段 %s').replace('%s', time(target)));
+      } else {
+        showToast(t('暂未检测到高潮片段'));
+      }
+    } finally {
+      bestPartBusy = false;
+    }
+  }
+
+  function toggleQuickVibe(mode: 'slowed' | 'nightcore') {
+    const fx = playback.audioEffects ?? { speed: 1, pitch: 0, reverb: 'off' as const };
+    const isSlowed = Math.abs(fx.speed - 0.85) < 0.02 && fx.pitch === -2 && fx.reverb === 'hall';
+    const isNightcore = Math.abs(fx.speed - 1.25) < 0.02 && fx.pitch === 3 && fx.reverb === 'off';
+    const next =
+      mode === 'slowed'
+        ? (isSlowed ? { ...fx, speed: 1, pitch: 0, reverb: 'off' as const } : { ...fx, speed: 0.85, pitch: -2, reverb: 'hall' as const })
+        : (isNightcore ? { ...fx, speed: 1, pitch: 0, reverb: 'off' as const } : { ...fx, speed: 1.25, pitch: 3, reverb: 'off' as const });
+    void control({ type: 'audio_effects', value: next });
+    showToast(
+      next.speed === 1 && next.pitch === 0 && next.reverb === 'off'
+        ? t('已恢复原声播放')
+        : mode === 'slowed'
+          ? t('已切换：Slowed + Reverb')
+          : t('已切换：Nightcore')
+    );
+  }
+
   function control(command: Action) {
     if (remoteStatus?.connectedHost && isTauri()) {
       let mapped: { action: string; id?: string; value?: number } | undefined;
@@ -4634,6 +4677,25 @@
             {#if playback.currentSong && !pending}
               {@const song = playback.currentSong}
               <div class="song-actions">
+                <button class="pill" onclick={() => void jumpToBestPart()} disabled={busy || bestPartBusy} title={t('跳转到歌曲热度最高的高潮/副歌片段')}>
+                  <Flame size={15}/> {t(bestPartBusy ? '定位中…' : '跳到高潮')}
+                </button>
+                <button
+                  class="pill"
+                  aria-pressed={Math.abs((playback.audioEffects?.speed ?? 1) - 0.85) < 0.02 && playback.audioEffects?.reverb === 'hall'}
+                  onclick={() => toggleQuickVibe('slowed')}
+                  title={t('一键切换降速混响氛围版（再次点击恢复原声）')}
+                >
+                  Slowed + Reverb
+                </button>
+                <button
+                  class="pill"
+                  aria-pressed={Math.abs((playback.audioEffects?.speed ?? 1) - 1.25) < 0.02 && (playback.audioEffects?.pitch ?? 0) === 3}
+                  onclick={() => toggleQuickVibe('nightcore')}
+                  title={t('一键切换 Nightcore 加速升调版（再次点击恢复原声）')}
+                >
+                  Nightcore
+                </button>
                 <button class="pill" onclick={openRadio}><Radio size={16}/> {t('相似歌曲')}</button>
                 <button class="pill" aria-pressed={favoriteIds.has(song.id)} onclick={() => toggleFavorite(song)}><Heart size={16} fill={favoriteIds.has(song.id) ? 'currentColor' : 'none'}/> {t('收藏')}</button>
                 <button class="pill" onclick={downloadCurrent} disabled={downloading || downloads.some(song => song.id === playback.currentSong?.id)}>

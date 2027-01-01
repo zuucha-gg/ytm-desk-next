@@ -2577,3 +2577,106 @@ pub async fn browse_section_more(browse_id: String, params: Option<String>) -> R
     .await
     .map_err(|e| e.to_string())?
 }
+
+fn extract_best_part_from_html(html: &str) -> Option<f64> {
+    // Parse YouTube's heatMarkerRenderer entries from watch HTML (`timeRangeStartMillis` + `heatMarkerIntensityScoreNormalized`).
+    let mut best_score = 0.0_f64;
+    let mut best_sec: Option<f64> = None;
+    let needle = "\"heatMarkerRenderer\"";
+    let mut rest = html;
+    while let Some(pos) = rest.find(needle) {
+        let slice = &rest[pos + needle.len()..];
+        let window = &slice[..slice.len().min(480)];
+        let start_ms = window
+            .find("\"timeRangeStartMillis\"")
+            .and_then(|idx| {
+                let tail = &window[idx + 22..];
+                let digits: String = tail
+                    .chars()
+                    .skip_while(|c| !c.is_ascii_digit())
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                digits.parse::<u64>().ok()
+            });
+        let score = window
+            .find("\"heatMarkerIntensityScoreNormalized\"")
+            .and_then(|idx| {
+                let tail = &window[idx + 36..];
+                let num: String = tail
+                    .chars()
+                    .skip_while(|c| !c.is_ascii_digit() && *c != '.')
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .collect();
+                num.parse::<f64>().ok()
+            });
+        if let (Some(ms), Some(sc)) = (start_ms, score) {
+            let sec = ms as f64 / 1000.0;
+            // Skip opening 5 seconds (often inflated by initial clicks)
+            if sec >= 5.0 && sc > best_score {
+                best_score = sc;
+                best_sec = Some(sec);
+            }
+        }
+        rest = slice;
+    }
+    best_sec
+}
+
+#[tauri::command]
+pub async fn track_best_part(video_id: String) -> Result<Option<f64>, String> {
+    let vid = video_id.trim().to_owned();
+    if vid.len() != 11 || !vid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Ok(None);
+    }
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Option<f64>>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&vid) {
+            return Ok(*hit);
+        }
+    }
+    let vid_for_net = vid.clone();
+    let found = tauri::async_runtime::spawn_blocking(move || {
+        let url = format!("https://www.youtube.com/watch?v={vid_for_net}&hl=en");
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(10)))
+            .build()
+            .new_agent();
+        let resp = agent
+            .get(&url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
+            .call()
+            .ok()?;
+        let body = resp.into_body().read_to_string().ok()?;
+        extract_best_part_from_html(&body)
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(vid, found);
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod best_part_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_best_part_peak_from_heat_markers() {
+        let sample = r#"
+            {"heatMarkerRenderer":{"timeRangeStartMillis":"0","markerDurationMillis":"2000","heatMarkerIntensityScoreNormalized":1.0}},
+            {"heatMarkerRenderer":{"timeRangeStartMillis":"42000","markerDurationMillis":"2000","heatMarkerIntensityScoreNormalized":0.61}},
+            {"heatMarkerRenderer":{"timeRangeStartMillis":"68500","markerDurationMillis":"2000","heatMarkerIntensityScoreNormalized":0.97}}
+        "#;
+        assert_eq!(extract_best_part_from_html(sample), Some(68.5));
+    }
+}

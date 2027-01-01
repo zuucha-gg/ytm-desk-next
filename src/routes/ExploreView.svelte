@@ -2,7 +2,7 @@
   import Artwork from '../Artwork.svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { onMount } from 'svelte';
-  import { Compass, Disc3, Flame, Play, RefreshCw, Sparkles } from '@lucide/svelte';
+  import { ChevronDown, ChevronUp, Compass, Disc3, Flame, Play, RefreshCw, Sparkles } from '@lucide/svelte';
   import type { Translate } from '../i18n';
   import { contextTrigger, showCollectionContextMenu, showTrackContextMenu } from './context-menu';
 
@@ -16,7 +16,7 @@
     artistId?: string;
   };
   type Shelf = { title: string; items: Card[] };
-  type Section = 'explore' | 'charts' | 'moods' | 'releases';
+  type Section = 'explore' | 'charts' | 'moods' | 'releases' | 'reels';
 
   let {
     busy = false,
@@ -36,16 +36,46 @@
   let loading = $state(false);
   let error = $state('');
   let cache = $state<Partial<Record<Section, Shelf[]>>>({});
+  let reelIndex = $state(0);
   const shelves = $derived(cache[section] ?? []);
+  const reelTracks = $derived.by(() => {
+    const seen = new Set<string>();
+    const out: Card[] = [];
+    for (const key of ['charts', 'explore', 'releases'] as const) {
+      for (const shelf of cache[key] ?? []) {
+        for (const item of shelf.items) {
+          if (/^[\w-]{11}$/.test(item.id) && !seen.has(item.id)) {
+            seen.add(item.id);
+            out.push(item);
+          }
+        }
+      }
+    }
+    return out;
+  });
+
+  function stepReel(delta: number) {
+    if (!reelTracks.length) return;
+    reelIndex = (reelIndex + delta + reelTracks.length) % reelTracks.length;
+    const item = reelTracks[reelIndex];
+    if (item) onplay(item);
+  }
 
   const tabs: { id: Section; label: string }[] = [
     { id: 'explore', label: '探索概览' },
+    { id: 'reels', label: '刷歌流' },
     { id: 'charts', label: '排行榜 Charts' },
     { id: 'moods', label: '心情与流派' },
     { id: 'releases', label: '新歌发行' },
   ];
 
   async function loadSection(target: Section, force = false) {
+    if (target === 'reels') {
+      if (!cache.charts?.length || force) await loadSection('charts', force);
+      if (!cache.explore?.length) await loadSection('explore', false);
+      if (reelTracks.length && reelIndex >= reelTracks.length) reelIndex = 0;
+      return;
+    }
     if (!force && cache[target]?.length) return;
     loading = true;
     error = '';
@@ -117,7 +147,53 @@
     </div>
   </header>
 
-  {#if loading && !shelves.length}
+  {#if section === 'reels'}
+    {#if loading && !reelTracks.length}
+      <p class="explore-status">{t('正在加载探索内容...')}</p>
+    {:else if !reelTracks.length}
+      <p class="explore-status">{t('暂无可刷的推荐歌曲，请点击刷新重试。')}</p>
+    {:else}
+      {@const currentReel = reelTracks[Math.min(reelIndex, reelTracks.length - 1)]}
+      <div
+        class="reels-stage"
+        onwheel={e => {
+          if (Math.abs(e.deltaY) < 28) return;
+          e.preventDefault();
+          stepReel(e.deltaY > 0 ? 1 : -1);
+        }}
+      >
+        <div class="reel-card">
+          <div class="reel-bg" style={currentReel.cover ? `background-image:url(${currentReel.cover})` : ''}></div>
+          <div class="reel-content">
+            <div class="reel-art"><Artwork item={currentReel} /></div>
+            <div class="reel-meta">
+              <span class="reel-counter">{reelIndex + 1} / {reelTracks.length}</span>
+              <h3>{currentReel.title}</h3>
+              <p>{currentReel.detail}</p>
+              <div class="reel-actions">
+                <button class="pill primary" disabled={busy} onclick={() => onplay(currentReel)}>
+                  <Play size={15} fill="currentColor" /> {t('立即试听')}
+                </button>
+                {#if currentReel.detail}
+                  <button class="pill" onclick={() => onopenartist?.(currentReel.detail, false, currentReel.id)}>
+                    {t('打开歌手页面')}
+                  </button>
+                {/if}
+              </div>
+            </div>
+          </div>
+          <div class="reel-nav">
+            <button class="icon" title={t('上一首推荐')} aria-label={t('上一首推荐')} onclick={() => stepReel(-1)}>
+              <ChevronUp size={20} />
+            </button>
+            <button class="icon" title={t('下一首推荐')} aria-label={t('下一首推荐')} onclick={() => stepReel(1)}>
+              <ChevronDown size={20} />
+            </button>
+          </div>
+        </div>
+      </div>
+    {/if}
+  {:else if loading && !shelves.length}
     <p class="explore-status">{t('正在加载探索内容...')}</p>
   {:else if error}
     <p class="explore-status error">{error}</p>
@@ -184,4 +260,84 @@
   .explore-card:hover .explore-play { opacity: 1; }
   .explore-card strong { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .explore-card small { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .reels-stage {
+    display: grid;
+    place-items: center;
+    padding: 8px 0 24px;
+  }
+  .reel-card {
+    position: relative;
+    width: min(760px, 100%);
+    min-height: 360px;
+    border-radius: 22px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    background: var(--card);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 28px;
+    gap: 24px;
+  }
+  .reel-bg {
+    position: absolute;
+    inset: -24px;
+    background-size: cover;
+    background-position: center;
+    filter: blur(36px) saturate(1.4) brightness(0.42);
+    transform: scale(1.1);
+    pointer-events: none;
+  }
+  .reel-content {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    gap: 24px;
+    min-width: 0;
+    flex: 1;
+  }
+  .reel-art {
+    width: 210px;
+    height: 210px;
+    border-radius: 16px;
+    overflow: hidden;
+    flex: 0 0 auto;
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.45);
+  }
+  .reel-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+  }
+  .reel-counter {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent);
+    letter-spacing: 0.04em;
+  }
+  .reel-meta h3 {
+    margin: 0;
+    font-size: 24px;
+    line-height: 1.25;
+  }
+  .reel-meta p {
+    margin: 0;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .reel-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 8px;
+  }
+  .reel-nav {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
 </style>

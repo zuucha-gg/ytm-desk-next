@@ -234,6 +234,7 @@ pub fn run() {
                 keyboard_rgb::keyboard_rgb_rhythm_config,
                 discovery::browse_shelves,
                 discovery::browse_explore_section,
+                discovery::track_best_part,
                 discovery::discover_cards,
                 discovery::discover_artist,
                 discovery::browse_section_more,
