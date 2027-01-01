@@ -2,6 +2,59 @@ use crate::browser_sync::Item;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
+fn is_allowed_login_host(host: &str) -> bool {
+    let normalized = host.trim().to_ascii_lowercase();
+    let normalized = normalized.trim_end_matches('.');
+    if normalized.is_empty() {
+        return false;
+    }
+    const ALLOWED: [&str; 7] = [
+        "google.com",
+        "youtube.com",
+        "youtu.be",
+        "gstatic.com",
+        "googleusercontent.com",
+        "g.co",
+        "recaptcha.net",
+    ];
+    if ALLOWED
+        .iter()
+        .any(|domain| normalized == *domain || normalized.ends_with(&format!(".{domain}")))
+    {
+        return true;
+    }
+    // Regional Google 2FA / Sign-in domains: e.g. accounts.google.co.jp, google.com.hk, google.de
+    let labels: Vec<&str> = normalized.split('.').collect();
+    if labels.iter().any(|l| {
+        l.is_empty()
+            || !l
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }) {
+        return false;
+    }
+    let is_cc = |s: &str| s.len() == 2 && s.bytes().all(|b| b.is_ascii_lowercase());
+    let len = labels.len();
+    if len >= 2 && labels[len - 2] == "google" && is_cc(labels[len - 1]) {
+        return true;
+    }
+    if len >= 3
+        && labels[len - 3] == "google"
+        && (labels[len - 2] == "co" || labels[len - 2] == "com")
+        && is_cc(labels[len - 1])
+    {
+        return true;
+    }
+    false
+}
+
+fn is_allowed_login_navigation(url: &url::Url) -> bool {
+    if url.as_str() == "about:blank" {
+        return true;
+    }
+    url.scheme() == "https" && url.host_str().is_some_and(is_allowed_login_host)
+}
+
 #[tauri::command]
 pub async fn mobile_library(
     app: AppHandle,
@@ -11,7 +64,9 @@ pub async fn mobile_library(
     if crate::desktop_settings::is_offline_mode(&app) {
         return Err("离线模式下无法登录，请先关闭离线模式或恢复网络连接".into());
     }
-    if app.get_webview_window("music-account").is_some() {
+    if let Some(existing) = app.get_webview_window("music-account") {
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
         return Err("请先完成已打开的账号窗口".into());
     }
     let is_fresh = fresh.unwrap_or(false);
@@ -35,7 +90,11 @@ pub async fn mobile_library(
         "https://accounts.google.com/ServiceLogin"
     })
     .unwrap();
-    login.query_pairs_mut().append_pair("continue", &page);
+    login
+        .query_pairs_mut()
+        .append_pair("service", "youtube")
+        .append_pair("continue", &page);
+    let target_music_url = url::Url::parse(&page).unwrap();
     let initial_url = if is_fresh {
         url::Url::parse("about:blank").unwrap()
     } else {
@@ -50,16 +109,7 @@ pub async fn mobile_library(
                 .map_err(|e| e.to_string())?
                 .join("music-account"),
         )
-        .on_navigation(|u| {
-            u.as_str() == "about:blank"
-                || (u.scheme() == "https"
-                    && u.host_str().is_some_and(|h| {
-                        h == "google.com"
-                            || h.ends_with(".google.com")
-                            || h == "youtube.com"
-                            || h.ends_with(".youtube.com")
-                    }))
-        });
+        .on_navigation(is_allowed_login_navigation);
     #[cfg(not(target_os = "windows"))]
     {
         builder = builder.user_agent(crate::COMPAT_WEBVIEW_UA);
@@ -120,6 +170,15 @@ pub async fn mobile_library(
         while Instant::now() < deadline {
             if app.get_webview_window("music-account").is_none() {
                 return Err("已关闭登录窗口".into());
+            }
+            if win
+                .url()
+                .ok()
+                .is_some_and(|u| matches!(u.host_str(), Some("www.youtube.com" | "m.youtube.com")))
+            {
+                let _ = win.navigate(target_music_url.clone());
+                std::thread::sleep(Duration::from_millis(700));
+                continue;
             }
             if win
                 .url()
@@ -526,4 +585,43 @@ pub async fn mobile_logout(app: AppHandle) -> Result<(), String> {
     })
     .await
     .map_err(|_| "退出登录中断".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_regional_google_2fa_and_auth_support_hosts() {
+        for raw in [
+            "about:blank",
+            "https://accounts.google.com/ServiceLogin?service=youtube",
+            "https://accounts.google.co.jp/v3/signin",
+            "https://accounts.google.com.hk/CheckCookie",
+            "https://accounts.google.co.uk/signin/challenge",
+            "https://google.de/",
+            "https://music.youtube.com/library/playlists",
+            "https://www.youtube.com/",
+            "https://www.gstatic.com/accounts/static/foo.js",
+            "https://www.recaptcha.net/recaptcha/api2/bframe",
+            "https://g.co/verifyaccount",
+        ] {
+            let url = url::Url::parse(raw).unwrap();
+            assert!(is_allowed_login_navigation(&url), "should allow {raw}");
+        }
+    }
+
+    #[test]
+    fn blocks_non_https_and_lookalike_hosts() {
+        for raw in [
+            "http://accounts.google.com/",
+            "https://evilgoogle.com/",
+            "https://google.com.evil.org/",
+            "https://accounts.google.co.jp.evil.com/",
+            "https://example.com/",
+        ] {
+            let url = url::Url::parse(raw).unwrap();
+            assert!(!is_allowed_login_navigation(&url), "should block {raw}");
+        }
+    }
 }
