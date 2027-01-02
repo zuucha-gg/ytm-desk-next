@@ -7,10 +7,13 @@
     Clock,
     Flame,
     History,
+    Maximize,
     Maximize2,
     MessageSquare,
+    Minimize,
     Minimize2,
     Music2,
+    Pause,
     PictureInPicture2,
     Play,
     RefreshCw,
@@ -20,6 +23,9 @@
     ThumbsDown,
     ThumbsUp,
     Tv,
+    Volume1,
+    Volume2,
+    VolumeX,
     X,
   } from '@lucide/svelte';
   import type { Translate } from '../i18n';
@@ -71,15 +77,6 @@
     related: VideoItem[];
   };
 
-  type CommentItem = {
-    id: string;
-    author: string;
-    avatar: string;
-    text: string;
-    published: string;
-    likes: string;
-  };
-
   type MusicSong = { id: string; title: string; detail: string; cover: string };
 
   let {
@@ -102,6 +99,7 @@
 
   const HISTORY_KEY = 'ytm-video-history-v1';
   const PROGRESS_KEY = 'ytm-video-progress-v1';
+  const VOLUME_KEY = 'ytm-video-volume-v1';
   type Category =
     | 'for_you'
     | 'subscriptions'
@@ -141,6 +139,11 @@
   let loadingFeed = $state(false);
   let feedError = $state('');
 
+  // Internal navigation stack for mouse side buttons (Back/Forward) and Escape
+  let backStack = $state<VideoItem[]>([]);
+  let forwardStack = $state<VideoItem[]>([]);
+  let currentItem = $state<VideoItem | null>(null);
+
   let active = $state<VideoDetails | null>(null);
   let loadingVideo = $state(false);
   let videoError = $state('');
@@ -155,7 +158,21 @@
   let lastSkippedKey = '';
   let lastProgressSavedSec = 0;
   let resumedForVideoId = '';
+
+  // Custom player reactive state
+  let playerShellEl = $state<HTMLDivElement | null>(null);
   let videoEl = $state<HTMLVideoElement | null>(null);
+  let isPlaying = $state(false);
+  let currentTime = $state(0);
+  let videoDuration = $state(0);
+  let bufferedEnd = $state(0);
+  let seekDraft = $state<number | null>(null);
+  let videoVolume = $state<number>(loadSavedVolume());
+  let lastNonZeroVol = $state<number>(0.85);
+  let isMuted = $state(false);
+  let isFullscreen = $state(false);
+  let hudNotice = $state('');
+  let hudTimer: ReturnType<typeof setTimeout> | undefined;
 
   // Autoplay next countdown
   let upNextCountdown = $state<number | null>(null);
@@ -166,6 +183,56 @@
   let commentsLoading = $state(false);
   let commentsTotal = $state('');
   let comments = $state<CommentItem[]>([]);
+
+  type CommentItem = {
+    id: string;
+    author: string;
+    avatar: string;
+    text: string;
+    published: string;
+    likes: string;
+  };
+
+  function loadSavedVolume(): number {
+    try {
+      const v = Number(localStorage.getItem(VOLUME_KEY));
+      if (Number.isFinite(v) && v >= 0 && v <= 1) return v;
+    } catch {}
+    return 0.85;
+  }
+
+  function showHud(text: string) {
+    hudNotice = text;
+    if (hudTimer) clearTimeout(hudTimer);
+    hudTimer = setTimeout(() => {
+      hudNotice = '';
+    }, 1100);
+  }
+
+  export function goBack(): boolean {
+    if (!active) return false;
+    clearUpNextCountdown();
+    if (backStack.length > 0) {
+      const prev = backStack[backStack.length - 1];
+      backStack = backStack.slice(0, -1);
+      if (currentItem) forwardStack = [currentItem, ...forwardStack].slice(0, 20);
+      void openVideo(prev, 'history');
+      return true;
+    }
+    if (currentItem) forwardStack = [currentItem, ...forwardStack].slice(0, 20);
+    currentItem = null;
+    active = null;
+    return true;
+  }
+
+  export function goForward(): boolean {
+    if (!forwardStack.length) return false;
+    const next = forwardStack[0];
+    forwardStack = forwardStack.slice(1);
+    if (currentItem) backStack = [...backStack, currentItem].slice(-20);
+    void openVideo(next, 'history');
+    return true;
+  }
 
   function loadHistory(): VideoItem[] {
     try {
@@ -246,8 +313,10 @@
   function formatTime(sec: number): string {
     if (!Number.isFinite(sec) || sec < 0) return '0:00';
     const total = Math.floor(sec);
-    const m = Math.floor(total / 60);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
     const s = total % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
     return `${m}:${String(s).padStart(2, '0')}`;
   }
 
@@ -293,8 +362,15 @@
     }
   }
 
-  async function openVideo(item: VideoItem) {
+  async function openVideo(item: VideoItem, navMode: 'push' | 'history' = 'push') {
     clearUpNextCountdown();
+    if (navMode === 'push') {
+      if (currentItem && currentItem.id !== item.id) {
+        backStack = [...backStack, currentItem].slice(-20);
+      }
+      forwardStack = [];
+    }
+    currentItem = item;
     onVideoPlay?.();
     loadingVideo = true;
     videoError = '';
@@ -304,6 +380,11 @@
     selectedStreamIdx = 0;
     selectedCaptionIdx = -1;
     useEmbedFallback = false;
+    isPlaying = false;
+    currentTime = 0;
+    videoDuration = 0;
+    bufferedEnd = 0;
+    seekDraft = null;
     commentsOpen = false;
     comments = [];
     commentsTotal = '';
@@ -311,6 +392,7 @@
     try {
       const details = await invoke<VideoDetails>('video_details', { videoId: item.id });
       active = details;
+      videoDuration = details.durationSec || 0;
       if (!details.streams.length) {
         useEmbedFallback = true;
       }
@@ -358,13 +440,83 @@
     }
   }
 
+  function applyVideoVolume(next: number, showOverlay = false) {
+    const clamped = Math.max(0, Math.min(1, Math.round(next * 100) / 100));
+    videoVolume = clamped;
+    if (clamped > 0.01) {
+      lastNonZeroVol = clamped;
+      isMuted = false;
+    } else {
+      isMuted = true;
+    }
+    if (videoEl) {
+      videoEl.volume = clamped;
+      videoEl.muted = isMuted;
+    }
+    try {
+      localStorage.setItem(VOLUME_KEY, String(clamped));
+    } catch {}
+    if (showOverlay) {
+      showHud(isMuted || clamped <= 0.005 ? t('已静音') : `${t('音量')} ${Math.round(clamped * 100)}%`);
+    }
+  }
+
+  function toggleVideoMute() {
+    if (isMuted || videoVolume <= 0.01) {
+      applyVideoVolume(lastNonZeroVol > 0.05 ? lastNonZeroVol : 0.8, true);
+    } else {
+      lastNonZeroVol = videoVolume;
+      applyVideoVolume(0, true);
+    }
+  }
+
+  function toggleVideoPlay() {
+    if (!videoEl) return;
+    if (videoEl.paused) {
+      void videoEl.play().catch(() => {});
+      showHud(t('播放'));
+    } else {
+      videoEl.pause();
+      showHud(t('暂停'));
+    }
+  }
+
+  function seekTo(sec: number, announce = false) {
+    if (!videoEl) return;
+    const maxSec = videoEl.duration || videoDuration || 0;
+    const clamped = Math.max(0, maxSec > 0 ? Math.min(maxSec, sec) : sec);
+    videoEl.currentTime = clamped;
+    currentTime = clamped;
+    if (announce) showHud(formatTime(clamped));
+  }
+
+  function handlePlayerWheel(event: WheelEvent, alwaysVolume = false) {
+    if (!active || useEmbedFallback || !videoEl) return;
+    // Scroll page normally over the player unless in fullscreen, hovering the volume control, or holding Shift/Alt
+    if (!alwaysVolume && !isFullscreen && !event.shiftKey && !event.altKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const step = event.shiftKey ? 0.02 : 0.05;
+    const delta = event.deltaY < 0 ? step : -step;
+    applyVideoVolume(videoVolume + delta, true);
+  }
+
   function handleVideoLoadedMetadata() {
-    if (!videoEl || !active || resumedForVideoId === active.id) return;
-    resumedForVideoId = active.id;
-    const saved = readSavedProgress(active.id);
-    if (saved > 10 && (!videoEl.duration || saved < videoEl.duration - 10)) {
-      videoEl.currentTime = saved;
-      onToast?.(t('已从上次进度 %s 继续播放').replace('%s', formatTime(saved)));
+    if (!videoEl || !active) return;
+    videoEl.volume = videoVolume;
+    videoEl.muted = isMuted;
+    videoEl.playbackRate = playbackRate;
+    if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+      videoDuration = videoEl.duration;
+    }
+    if (resumedForVideoId !== active.id) {
+      resumedForVideoId = active.id;
+      const saved = readSavedProgress(active.id);
+      if (saved > 10 && (!videoEl.duration || saved < videoEl.duration - 10)) {
+        videoEl.currentTime = saved;
+        currentTime = saved;
+        onToast?.(t('已从上次进度 %s 继续播放').replace('%s', formatTime(saved)));
+      }
     }
     applyCaptionTrack();
   }
@@ -377,9 +529,21 @@
     }
   }
 
+  function updateBuffered() {
+    if (!videoEl || !videoEl.buffered.length) return;
+    try {
+      bufferedEnd = videoEl.buffered.end(videoEl.buffered.length - 1);
+    } catch {}
+  }
+
   function handleVideoTimeUpdate() {
     if (!videoEl || !active) return;
     const now = videoEl.currentTime;
+    if (seekDraft === null) currentTime = now;
+    if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+      videoDuration = videoEl.duration;
+    }
+    updateBuffered();
     if (Math.abs(now - lastProgressSavedSec) >= 5) {
       lastProgressSavedSec = now;
       writeSavedProgress(active.id, now, videoEl.duration || active.durationSec || 0);
@@ -391,6 +555,7 @@
         if (lastSkippedKey !== key) {
           lastSkippedKey = key;
           videoEl.currentTime = seg.end;
+          currentTime = seg.end;
           onToast?.(t('SponsorBlock 已跳过片段 (%s)').replace('%s', seg.category));
         }
         break;
@@ -408,7 +573,7 @@
         ? sec
         : total > 20 ? Math.round(total * 0.32) : 0;
       if (videoEl && target > 0) {
-        videoEl.currentTime = target;
+        seekTo(target, true);
         onToast?.(t('已跳至高潮片段 %s').replace('%s', formatTime(target)));
       } else {
         onToast?.(t('暂未检测到高潮片段'));
@@ -425,6 +590,18 @@
         await document.exitPictureInPicture();
       } else if (videoEl.requestPictureInPicture) {
         await videoEl.requestPictureInPicture();
+      }
+    } catch {}
+  }
+
+  async function toggleFullscreen() {
+    const target = playerShellEl ?? videoEl;
+    if (!target) return;
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await target.requestFullscreen();
       }
     } catch {}
   }
@@ -446,6 +623,7 @@
     if (!q) return;
     clearUpNextCountdown();
     active = null;
+    currentItem = null;
     searchQuery = q;
     void loadFeed(category, q);
   }
@@ -456,23 +634,32 @@
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     const k = event.key.toLowerCase();
-    if (k === 'k') {
+    if (k === 'k' || event.code === 'Space') {
       event.preventDefault();
-      if (videoEl.paused) void videoEl.play().catch(() => {});
-      else videoEl.pause();
-    } else if (k === 'j') {
+      event.stopPropagation();
+      toggleVideoPlay();
+    } else if (k === 'j' || event.key === 'ArrowLeft') {
       event.preventDefault();
-      videoEl.currentTime = Math.max(0, videoEl.currentTime - 10);
-    } else if (k === 'l') {
+      event.stopPropagation();
+      seekTo(videoEl.currentTime - (k === 'j' ? 10 : 5), true);
+    } else if (k === 'l' || event.key === 'ArrowRight') {
       event.preventDefault();
-      videoEl.currentTime = Math.min(videoEl.duration || Infinity, videoEl.currentTime + 10);
+      event.stopPropagation();
+      seekTo(videoEl.currentTime + (k === 'l' ? 10 : 5), true);
+    } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+      event.preventDefault();
+      event.stopPropagation();
+      applyVideoVolume(videoVolume + (event.key === 'ArrowUp' ? 0.05 : -0.05), true);
+    } else if (k === 'm') {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleVideoMute();
     } else if (k === 't') {
       event.preventDefault();
       theaterWide = !theaterWide;
     } else if (k === 'f') {
       event.preventDefault();
-      if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
-      else void videoEl.requestFullscreen?.().catch(() => {});
+      void toggleFullscreen();
     }
   }
 
@@ -487,23 +674,36 @@
     applyCaptionTrack();
   });
 
+  const displayTime = $derived(seekDraft ?? currentTime);
+  const effectiveDuration = $derived(videoDuration > 0 ? videoDuration : active?.durationSec || 0);
+  const progressPct = $derived(effectiveDuration > 0 ? Math.min(100, Math.max(0, (displayTime / effectiveDuration) * 100)) : 0);
+  const bufferedPct = $derived(effectiveDuration > 0 ? Math.min(100, Math.max(0, (bufferedEnd / effectiveDuration) * 100)) : 0);
+
   onMount(() => {
     const initial: Category = !guestMode ? 'for_you' : 'mv';
     category = initial;
     void loadFeed(initial);
+    const onFsChange = () => {
+      isFullscreen = Boolean(document.fullscreenElement);
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+    };
   });
 
   onDestroy(() => {
     clearUpNextCountdown();
+    if (hudTimer) clearTimeout(hudTimer);
   });
 </script>
 
-<svelte:window onkeydown={handleVideoKeydown} />
+<svelte:window onkeydowncapture={handleVideoKeydown} />
 
 <div class="video-mode">
   <header class="vm-header">
     <div class="vm-brand">
-      <Tv size={20} />
+      <div class="vm-brand-icon"><Tv size={19} /></div>
       <div>
         <h2>{t('视频模式')}</h2>
         <small>{t('无广告直连播放 · SponsorBlock 自动跳过 · Return YouTube Dislike · 一键切音乐模式')}</small>
@@ -516,6 +716,7 @@
           e.preventDefault();
           clearUpNextCountdown();
           active = null;
+          currentItem = null;
           void loadFeed(category, searchQuery);
         }}
       >
@@ -540,68 +741,10 @@
     <div class="vm-watch-layout" class:wide={theaterWide}>
       <div class="vm-watch-main">
         <div class="vm-watch-top">
-          <button class="pill" onclick={() => { clearUpNextCountdown(); active = null; }}>
+          <button class="pill" onclick={() => { if (!goBack()) { active = null; currentItem = null; } }}>
             <ArrowLeft size={15} /> {t('返回视频列表')}
           </button>
           <div class="vm-watch-controls">
-            {#if active.streams.length && !useEmbedFallback}
-              <select
-                class="vm-select"
-                aria-label={t('画质')}
-                value={selectedStreamIdx}
-                onchange={e => {
-                  const tPos = videoEl?.currentTime ?? 0;
-                  selectedStreamIdx = Number(e.currentTarget.value);
-                  setTimeout(() => {
-                    if (videoEl && tPos > 0) {
-                      videoEl.currentTime = tPos;
-                      void videoEl.play().catch(() => {});
-                    }
-                  }, 150);
-                }}
-              >
-                {#each active.streams as s, idx (s.label)}
-                  <option value={idx}>{s.label}</option>
-                {/each}
-              </select>
-              <select
-                class="vm-select"
-                aria-label={t('倍速')}
-                value={playbackRate}
-                onchange={e => { playbackRate = Number(e.currentTarget.value); }}
-              >
-                {#each [0.5, 0.75, 1, 1.25, 1.5, 2] as r}
-                  <option value={r}>{r}x</option>
-                {/each}
-              </select>
-              {#if active.captions.length}
-                <label class="vm-cc-wrap" title={t('字幕')}>
-                  <Captions size={14} />
-                  <select
-                    class="vm-select"
-                    aria-label={t('字幕')}
-                    value={selectedCaptionIdx}
-                    onchange={e => { selectedCaptionIdx = Number(e.currentTarget.value); }}
-                  >
-                    <option value={-1}>{t('关闭字幕')}</option>
-                    {#each active.captions as cap, idx (`${cap.lang}-${idx}`)}
-                      <option value={idx}>{cap.label}</option>
-                    {/each}
-                  </select>
-                </label>
-              {/if}
-              <button class="pill" onclick={() => void togglePiP()} title={t('画中画')}>
-                <PictureInPicture2 size={14} /> PiP
-              </button>
-            {/if}
-            <button
-              class="pill"
-              aria-pressed={theaterWide}
-              onclick={() => { theaterWide = !theaterWide; }}
-              title="T"
-            >
-              {#if theaterWide}<Minimize2 size={14} /> {t('退出宽屏')}{:else}<Maximize2 size={14} /> {t('剧场宽屏')}{/if}
-            </button>
             <button
               class="pill"
               aria-pressed={autoplayNext}
@@ -619,60 +762,218 @@
           </div>
         </div>
 
-        <div class="vm-player-box">
-          {#if loadingVideo}
-            <div class="vm-player-loading">{t('正在解析无广告视频流…')}</div>
-          {:else if !useEmbedFallback && active.streams[selectedStreamIdx]}
-            <!-- svelte-ignore a11y_media_has_caption -->
-            <video
-              bind:this={videoEl}
-              class="vm-video"
-              src={active.streams[selectedStreamIdx].url}
-              poster={active.thumbnail}
-              crossorigin="anonymous"
-              controls
-              autoplay
-              playsinline
-              onloadedmetadata={handleVideoLoadedMetadata}
-              ontimeupdate={handleVideoTimeUpdate}
-              onended={startUpNextCountdown}
-              onplay={() => { clearUpNextCountdown(); onVideoPlay?.(); }}
-              onerror={() => {
-                useEmbedFallback = true;
-                onToast?.(t('直连流受限，已自动切换为无 Cookie 内嵌播放器'));
-              }}
-            >
-              {#each active.captions as cap, idx (`track-${active.id}-${idx}`)}
-                <track
-                  kind="subtitles"
-                  label={cap.label}
-                  srclang={cap.lang}
-                  src={cap.url}
-                />
-              {/each}
-            </video>
-          {:else}
-            <iframe
-              class="vm-iframe"
-              src={active.fallbackEmbedUrl}
-              title={active.title}
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-              allowfullscreen
-            ></iframe>
-          {/if}
+        <div class="vm-player-shell" bind:this={playerShellEl}>
+          <div
+            class="vm-player-box"
+            role="region"
+            aria-label={active.title}
+            onwheel={(e) => handlePlayerWheel(e, false)}
+          >
+            {#if loadingVideo}
+              <div class="vm-player-loading">{t('正在解析无广告视频流…')}</div>
+            {:else if !useEmbedFallback && active.streams[selectedStreamIdx]}
+              <!-- svelte-ignore a11y_media_has_caption -->
+              <video
+                bind:this={videoEl}
+                class="vm-video"
+                src={active.streams[selectedStreamIdx].url}
+                poster={active.thumbnail}
+                crossorigin="anonymous"
+                autoplay
+                playsinline
+                onclick={toggleVideoPlay}
+                ondblclick={() => void toggleFullscreen()}
+                onloadedmetadata={handleVideoLoadedMetadata}
+                onprogress={updateBuffered}
+                ontimeupdate={handleVideoTimeUpdate}
+                onended={() => { isPlaying = false; startUpNextCountdown(); }}
+                onplay={() => { isPlaying = true; clearUpNextCountdown(); onVideoPlay?.(); }}
+                onpause={() => { isPlaying = false; }}
+                onerror={() => {
+                  useEmbedFallback = true;
+                  onToast?.(t('直连流受限，已自动切换为无 Cookie 内嵌播放器'));
+                }}
+              >
+                {#each active.captions as cap, idx (`track-${active.id}-${idx}`)}
+                  <track
+                    kind="subtitles"
+                    label={cap.label}
+                    srclang={cap.lang}
+                    src={cap.url}
+                  />
+                {/each}
+              </video>
+            {:else}
+              <iframe
+                class="vm-iframe"
+                src={active.fallbackEmbedUrl}
+                title={active.title}
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+                allowfullscreen
+              ></iframe>
+            {/if}
 
-          {#if upNextCountdown !== null && active.related[0]}
-            {@const nextVid = active.related[0]}
-            <div class="vm-upnext-overlay">
-              <div class="vm-upnext-card">
-                <small>{upNextCountdown} {t('秒后自动播放下一集')}</small>
-                <strong>{nextVid.title}</strong>
-                <span>{nextVid.channel}</span>
-                <div class="vm-upnext-btns">
-                  <button class="pill primary" onclick={() => { clearUpNextCountdown(); void openVideo(nextVid); }}>
-                    <Play size={14} fill="currentColor" /> {t('立即播放')}
+            {#if hudNotice}
+              <div class="vm-hud-pill">{hudNotice}</div>
+            {/if}
+
+            {#if upNextCountdown !== null && active.related[0]}
+              {@const nextVid = active.related[0]}
+              <div class="vm-upnext-overlay">
+                <div class="vm-upnext-card">
+                  <small>{upNextCountdown} {t('秒后自动播放下一集')}</small>
+                  <strong>{nextVid.title}</strong>
+                  <span>{nextVid.channel}</span>
+                  <div class="vm-upnext-btns">
+                    <button class="pill primary" onclick={() => { clearUpNextCountdown(); void openVideo(nextVid); }}>
+                      <Play size={14} fill="currentColor" /> {t('立即播放')}
+                    </button>
+                    <button class="pill" onclick={clearUpNextCountdown}>{t('取消连播')}</button>
+                  </div>
+                </div>
+              </div>
+            {/if}
+          </div>
+
+          {#if !useEmbedFallback && active.streams[selectedStreamIdx]}
+            <div class="vm-custom-bar">
+              <div class="vm-seek-wrap">
+                <div class="vm-seek-track">
+                  <div class="vm-seek-buffered" style={`width:${bufferedPct}%`}></div>
+                  {#if effectiveDuration > 0 && active.sponsorSegments.length}
+                    {#each active.sponsorSegments as seg, i (`sb-mark-${i}`)}
+                      <div
+                        class="vm-seek-sb"
+                        style={`left:${(seg.start / effectiveDuration) * 100}%;width:${Math.max(0.8, ((seg.end - seg.start) / effectiveDuration) * 100)}%`}
+                        title={`${seg.category}: ${formatTime(seg.start)}–${formatTime(seg.end)}`}
+                      ></div>
+                    {/each}
+                  {/if}
+                  <div class="vm-seek-fill" style={`width:${progressPct}%`}></div>
+                </div>
+                <input
+                  class="vm-seek-input"
+                  type="range"
+                  aria-label={t('播放进度')}
+                  min={0}
+                  max={effectiveDuration || 1}
+                  step={0.25}
+                  value={displayTime}
+                  oninput={e => { seekDraft = e.currentTarget.valueAsNumber; }}
+                  onchange={e => {
+                    const target = e.currentTarget.valueAsNumber;
+                    seekDraft = null;
+                    seekTo(target, false);
+                  }}
+                  onpointerup={() => {
+                    if (seekDraft !== null) {
+                      const target = seekDraft;
+                      seekDraft = null;
+                      seekTo(target, false);
+                    }
+                  }}
+                />
+              </div>
+
+              <div class="vm-bar-row">
+                <div class="vm-bar-left">
+                  <button class="vm-ctrl-btn primary" onclick={toggleVideoPlay} title={t(isPlaying ? '暂停' : '播放')}>
+                    {#if isPlaying}<Pause size={16} fill="currentColor" />{:else}<Play size={16} fill="currentColor" />{/if}
                   </button>
-                  <button class="pill" onclick={clearUpNextCountdown}>{t('取消连播')}</button>
+                  {#if active.related[0]}
+                    <button class="vm-ctrl-btn" onclick={() => void openVideo(active!.related[0])} title={t('下一首')}>
+                      <SkipForward size={16} />
+                    </button>
+                  {/if}
+                  <span class="vm-time">{formatTime(displayTime)} <em>/</em> {formatTime(effectiveDuration)}</span>
+
+                  <div class="vm-vol-box" onwheel={(e) => handlePlayerWheel(e, true)}>
+                    <button class="vm-ctrl-btn" onclick={toggleVideoMute} title={t(isMuted || videoVolume <= 0.01 ? '取消静音' : '静音')}>
+                      {#if isMuted || videoVolume <= 0.01}
+                        <VolumeX size={16} />
+                      {:else if videoVolume < 0.5}
+                        <Volume1 size={16} />
+                      {:else}
+                        <Volume2 size={16} />
+                      {/if}
+                    </button>
+                    <input
+                      class="vm-vol-slider"
+                      type="range"
+                      aria-label={t('音量')}
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={isMuted ? 0 : videoVolume}
+                      style={`--vvol:${Math.round((isMuted ? 0 : videoVolume) * 100)}%`}
+                      oninput={e => applyVideoVolume(e.currentTarget.valueAsNumber, false)}
+                    />
+                    <span class="vm-vol-pct">{Math.round((isMuted ? 0 : videoVolume) * 100)}%</span>
+                  </div>
+                </div>
+
+                <div class="vm-bar-right">
+                  {#if active.streams.length > 1}
+                    <select
+                      class="vm-select"
+                      aria-label={t('画质')}
+                      value={selectedStreamIdx}
+                      onchange={e => {
+                        const tPos = videoEl?.currentTime ?? 0;
+                        selectedStreamIdx = Number(e.currentTarget.value);
+                        setTimeout(() => {
+                          if (videoEl && tPos > 0) {
+                            videoEl.currentTime = tPos;
+                            void videoEl.play().catch(() => {});
+                          }
+                        }, 150);
+                      }}
+                    >
+                      {#each active.streams as s, idx (s.label)}
+                        <option value={idx}>{s.label}</option>
+                      {/each}
+                    </select>
+                  {/if}
+                  <select
+                    class="vm-select"
+                    aria-label={t('倍速')}
+                    value={playbackRate}
+                    onchange={e => { playbackRate = Number(e.currentTarget.value); }}
+                  >
+                    {#each [0.5, 0.75, 1, 1.25, 1.5, 2] as r}
+                      <option value={r}>{r}x</option>
+                    {/each}
+                  </select>
+                  {#if active.captions.length}
+                    <label class="vm-cc-wrap" title={t('字幕')}>
+                      <Captions size={14} />
+                      <select
+                        class="vm-select"
+                        aria-label={t('字幕')}
+                        value={selectedCaptionIdx}
+                        onchange={e => { selectedCaptionIdx = Number(e.currentTarget.value); }}
+                      >
+                        <option value={-1}>{t('关闭字幕')}</option>
+                        {#each active.captions as cap, idx (`${cap.lang}-${idx}`)}
+                          <option value={idx}>{cap.label}</option>
+                        {/each}
+                      </select>
+                    </label>
+                  {/if}
+                  <button class="vm-ctrl-btn" onclick={() => void togglePiP()} title="PiP">
+                    <PictureInPicture2 size={15} />
+                  </button>
+                  <button
+                    class="vm-ctrl-btn"
+                    aria-pressed={theaterWide}
+                    onclick={() => { theaterWide = !theaterWide; }}
+                    title={t(theaterWide ? '退出宽屏' : '剧场宽屏')}
+                  >
+                    {#if theaterWide}<Minimize2 size={15} />{:else}<Maximize2 size={15} />{/if}
+                  </button>
+                  <button class="vm-ctrl-btn" onclick={() => void toggleFullscreen()} title="F">
+                    {#if isFullscreen}<Minimize size={15} />{:else}<Maximize size={15} />{/if}
+                  </button>
                 </div>
               </div>
             </div>
@@ -720,9 +1021,7 @@
               {#each active.sponsorSegments as seg, i (`sb-${i}`)}
                 <button
                   class="vm-sb-chip"
-                  onclick={() => {
-                    if (videoEl) videoEl.currentTime = seg.end;
-                  }}
+                  onclick={() => seekTo(seg.end, true)}
                   title={t('点击跳到片段结束')}
                 >
                   {seg.category}: {formatTime(seg.start)}–{formatTime(seg.end)}
@@ -827,7 +1126,7 @@
             <div class="vm-thumb">
               <img src={item.thumbnail} alt="" loading="lazy" />
               {#if item.duration}<span class="vm-dur"><Clock size={11} /> {item.duration}</span>{/if}
-              <span class="vm-play-badge"><Play size={16} fill="currentColor" /></span>
+              <span class="vm-play-badge"><Play size={18} fill="currentColor" /></span>
             </div>
             <strong>{item.title}</strong>
             <small>{item.channel}</small>
@@ -843,10 +1142,17 @@
 
 <style>
   .video-mode {
+    flex: 1 1 auto;
+    height: 100%;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-gutter: stable;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 16px;
-    padding: 4px 8px 28px;
+    padding: 6px 14px 56px;
   }
   .vm-header {
     display: flex;
@@ -854,18 +1160,30 @@
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 12px;
+    padding: 12px 16px;
+    border-radius: 18px;
+    background: color-mix(in srgb, var(--card) 86%, transparent);
+    border: 1px solid var(--border);
   }
   .vm-brand {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 12px;
+  }
+  .vm-brand-icon {
+    width: 38px;
+    height: 38px;
+    border-radius: 12px;
+    display: grid;
+    place-items: center;
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--accent);
+    border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
   }
   .vm-brand h2 {
     margin: 0;
-    font-size: 20px;
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
+    font-size: 18px;
+    letter-spacing: -0.01em;
   }
   .vm-brand small {
     display: block;
@@ -883,12 +1201,15 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    padding: 0 12px;
+    padding: 0 13px;
     height: 36px;
     border-radius: 999px;
     border: 1px solid var(--border);
-    background: var(--card);
+    background: var(--selected);
     min-width: 240px;
+  }
+  .vm-search:focus-within {
+    border-color: var(--accent);
   }
   .vm-search input {
     border: 0;
@@ -897,7 +1218,7 @@
     color: var(--ink);
     font: inherit;
     font-size: 13px;
-    width: 210px;
+    width: 220px;
   }
   .vm-clear {
     background: transparent;
@@ -920,70 +1241,76 @@
   }
   .vm-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(248px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
     gap: 16px;
   }
   .vm-card {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 7px;
     text-align: left;
     background: var(--card);
     border: 1px solid var(--border);
-    border-radius: 14px;
+    border-radius: 16px;
     padding: 10px;
     color: var(--ink);
     cursor: pointer;
-    transition: transform 0.14s ease, border-color 0.14s ease;
+    transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
   }
   .vm-card:hover {
-    transform: translateY(-2px);
-    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+    transform: translateY(-3px);
+    border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.22);
   }
   .vm-thumb {
     position: relative;
     width: 100%;
     aspect-ratio: 16 / 9;
-    border-radius: 10px;
+    border-radius: 11px;
     overflow: hidden;
-    background: #0e0e12;
+    background: #0c0c10;
   }
   .vm-thumb img {
     width: 100%;
     height: 100%;
     object-fit: cover;
     display: block;
+    transition: transform 0.24s ease;
+  }
+  .vm-card:hover .vm-thumb img {
+    transform: scale(1.03);
   }
   .vm-dur {
     position: absolute;
-    right: 6px;
-    bottom: 6px;
+    right: 7px;
+    bottom: 7px;
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    padding: 2px 6px;
+    padding: 2px 7px;
     border-radius: 6px;
-    background: rgba(0, 0, 0, 0.78);
+    background: rgba(0, 0, 0, 0.8);
     color: #fff;
     font-size: 11px;
     font-weight: 600;
+    font-variant-numeric: tabular-nums;
   }
   .vm-play-badge {
     position: absolute;
     inset: 0;
     display: grid;
     place-items: center;
-    background: rgba(0, 0, 0, 0.28);
+    background: rgba(0, 0, 0, 0.25);
     color: #fff;
     opacity: 0;
-    transition: opacity 0.14s ease;
+    transition: opacity 0.16s ease;
   }
   .vm-card:hover .vm-play-badge {
     opacity: 1;
   }
   .vm-card strong {
     font-size: 13.5px;
-    line-height: 1.35;
+    line-height: 1.38;
     display: -webkit-box;
     -webkit-line-clamp: 2;
     line-clamp: 2;
@@ -998,11 +1325,11 @@
     text-overflow: ellipsis;
   }
   .vm-sub {
-    opacity: 0.8;
+    opacity: 0.78;
   }
   .vm-watch-layout {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 320px;
+    grid-template-columns: minmax(0, 1fr) 330px;
     gap: 18px;
     align-items: start;
   }
@@ -1028,33 +1355,33 @@
     gap: 8px;
     flex-wrap: wrap;
   }
-  .vm-cc-wrap {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    color: var(--muted);
-  }
-  .vm-select {
-    height: 32px;
-    padding: 0 10px;
-    border-radius: 999px;
+  .vm-player-shell {
+    border-radius: 18px;
+    overflow: hidden;
     border: 1px solid var(--border);
-    background: var(--card);
-    color: var(--ink);
-    font: inherit;
-    font-size: 12.5px;
-    max-width: 150px;
+    background: #08080b;
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.34);
+  }
+  .vm-player-shell:fullscreen {
+    border-radius: 0;
+    border: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    background: #000;
+  }
+  .vm-player-shell:fullscreen .vm-player-box {
+    flex: 1;
+    aspect-ratio: auto;
   }
   .vm-player-box {
     position: relative;
     width: 100%;
     aspect-ratio: 16 / 9;
-    border-radius: 16px;
-    overflow: hidden;
     background: #000;
-    border: 1px solid var(--border);
     display: grid;
     place-items: center;
+    overflow: hidden;
   }
   .vm-video,
   .vm-iframe {
@@ -1063,11 +1390,193 @@
     border: 0;
     display: block;
     background: #000;
+    cursor: pointer;
   }
   .vm-player-loading {
     color: #fff;
     font-size: 14px;
-    opacity: 0.8;
+    opacity: 0.82;
+  }
+  .vm-hud-pill {
+    position: absolute;
+    top: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 6px 14px;
+    border-radius: 999px;
+    background: rgba(15, 15, 22, 0.82);
+    backdrop-filter: blur(10px);
+    color: #fff;
+    font-size: 13px;
+    font-weight: 600;
+    pointer-events: none;
+    z-index: 5;
+  }
+  .vm-custom-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 14px 12px;
+    background: color-mix(in srgb, var(--card) 94%, #000);
+    border-top: 1px solid var(--border);
+    user-select: none;
+  }
+  .vm-seek-wrap {
+    position: relative;
+    height: 18px;
+    display: flex;
+    align-items: center;
+  }
+  .vm-seek-track {
+    position: relative;
+    width: 100%;
+    height: 5px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--ink) 18%, transparent);
+    overflow: hidden;
+    transition: height 0.14s ease;
+  }
+  .vm-seek-wrap:hover .vm-seek-track {
+    height: 7px;
+  }
+  .vm-seek-buffered {
+    position: absolute;
+    inset-block: 0;
+    left: 0;
+    background: color-mix(in srgb, var(--ink) 26%, transparent);
+    pointer-events: none;
+  }
+  .vm-seek-sb {
+    position: absolute;
+    inset-block: 0;
+    background: #22c55e;
+    opacity: 0.9;
+    z-index: 2;
+    pointer-events: none;
+  }
+  .vm-seek-fill {
+    position: absolute;
+    inset-block: 0;
+    left: 0;
+    background: var(--accent);
+    z-index: 1;
+    pointer-events: none;
+  }
+  .vm-seek-input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+    z-index: 3;
+  }
+  .vm-bar-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .vm-bar-left,
+  .vm-bar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .vm-ctrl-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--selected);
+    color: var(--ink);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    padding: 0;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+  }
+  .vm-ctrl-btn:hover {
+    border-color: var(--accent);
+  }
+  .vm-ctrl-btn.primary {
+    background: var(--accent);
+    color: var(--on-accent);
+    border-color: transparent;
+  }
+  .vm-time {
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+  .vm-time em {
+    font-style: normal;
+    opacity: 0.45;
+  }
+  .vm-vol-box {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding-left: 4px;
+  }
+  .vm-vol-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 82px;
+    height: 18px;
+    background: transparent;
+    cursor: pointer;
+    margin: 0;
+  }
+  .vm-vol-slider::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 999px;
+    background: linear-gradient(
+      to right,
+      var(--accent) 0%,
+      var(--accent) var(--vvol, 85%),
+      color-mix(in srgb, var(--ink) 20%, transparent) var(--vvol, 85%),
+      color-mix(in srgb, var(--ink) 20%, transparent) 100%
+    );
+  }
+  .vm-vol-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 12px;
+    height: 12px;
+    margin-top: -4px;
+    border-radius: 50%;
+    background: var(--ink);
+    border: 2px solid var(--accent);
+  }
+  .vm-vol-pct {
+    font-size: 11px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    min-width: 28px;
+  }
+  .vm-cc-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--muted);
+  }
+  .vm-select {
+    height: 30px;
+    padding: 0 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--selected);
+    color: var(--ink);
+    font: inherit;
+    font-size: 12px;
+    max-width: 140px;
+    cursor: pointer;
   }
   .vm-upnext-overlay {
     position: absolute;
@@ -1109,8 +1618,8 @@
   }
   .vm-meta-card {
     margin-top: 14px;
-    padding: 16px;
-    border-radius: 16px;
+    padding: 16px 18px;
+    border-radius: 18px;
     border: 1px solid var(--border);
     background: var(--card);
     display: flex;
@@ -1120,7 +1629,7 @@
   .vm-meta-card h3 {
     margin: 0;
     font-size: 18px;
-    line-height: 1.35;
+    line-height: 1.38;
   }
   .vm-meta-row {
     display: flex;
@@ -1197,7 +1706,7 @@
   .vm-comments {
     margin-top: 14px;
     padding: 16px;
-    border-radius: 16px;
+    border-radius: 18px;
     border: 1px solid var(--border);
     background: var(--card);
     display: flex;
@@ -1273,17 +1782,19 @@
     text-align: left;
     background: var(--card);
     border: 1px solid var(--border);
-    border-radius: 12px;
+    border-radius: 13px;
     padding: 8px;
     color: var(--ink);
     cursor: pointer;
+    transition: border-color 0.14s ease, transform 0.14s ease;
   }
   .vm-rel-card:hover {
+    transform: translateY(-1px);
     border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
   }
   .vm-rel-thumb {
     position: relative;
-    width: 120px;
+    width: 122px;
     aspect-ratio: 16 / 9;
     border-radius: 8px;
     overflow: hidden;
@@ -1304,6 +1815,7 @@
     background: rgba(0, 0, 0, 0.78);
     color: #fff;
     font-size: 10px;
+    font-variant-numeric: tabular-nums;
   }
   .vm-rel-meta {
     display: flex;

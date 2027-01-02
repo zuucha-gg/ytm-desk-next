@@ -358,13 +358,17 @@
     }
   }
 
+  let videoModeComponent = $state<{ goBack?: () => boolean; goForward?: () => boolean } | null>(null);
+
   function goBack() {
+    if (view === 'video' && videoModeComponent?.goBack?.()) return;
     if (!canGoBack) return;
     navCursor -= 1;
     applyNavEntry(navHistory[navCursor]);
   }
 
   function goForward() {
+    if (view === 'video' && videoModeComponent?.goForward?.()) return;
     if (!canGoForward) return;
     navCursor += 1;
     applyNavEntry(navHistory[navCursor]);
@@ -1458,6 +1462,7 @@
         sideComments = false;
         return;
       }
+      if (view === 'video' && videoModeComponent?.goBack?.()) { event.preventDefault(); return; }
       if (view === 'now') { event.preventDefault(); closeNow(); return; }
       if (view === 'artist') { event.preventDefault(); goBackFromArtist(); return; }
       if (view === 'home') {
@@ -4589,6 +4594,7 @@
         {:else if view === 'video'}
           {#await import('./VideoModeView.svelte') then { default: VideoModeView }}
           <VideoModeView
+            bind:this={videoModeComponent}
             accountSignedIn={accountSignedIn || Boolean(accountProfile.name || accountProfile.avatar || sidebarPlaylists.length)}
             {guestMode}
             translate={t}
