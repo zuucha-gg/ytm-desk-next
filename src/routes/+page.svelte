@@ -29,7 +29,7 @@
   import { getVersion } from '@tauri-apps/api/app';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { open } from '@tauri-apps/plugin-dialog';
-  import { ArrowDown, ArrowUp, AudioLines, BarChart3, Captions, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Compass, Copy, Download, ExternalLink, EyeOff, Flame, Heart, History, House, Info, Languages, Library, Link2, ListMusic, LocateFixed, Maximize2, MessageSquareText, MicVocal, Minus, Minimize2, Music2, PanelTop, Pause, PictureInPicture2, Play, Plus, Radio, Repeat, Repeat1, RotateCw, Search, Shuffle, SkipBack, SkipForward, SlidersHorizontal, Smartphone, Sparkles, Square, ThumbsUp, Timer, Type, UserRound, Users, Video, Volume1, Volume2, VolumeX, Wifi, WifiOff, X } from '@lucide/svelte';
+  import { ArrowDown, ArrowUp, AudioLines, BarChart3, Captions, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Compass, Copy, Download, ExternalLink, EyeOff, Flame, Heart, History, House, Info, Languages, Library, Link2, ListMusic, LocateFixed, Maximize2, MessageSquareText, MicVocal, Minus, Minimize2, Music2, PanelTop, Pause, PictureInPicture2, Play, Plus, Radio, Repeat, Repeat1, RotateCw, Search, Shuffle, SkipBack, SkipForward, SlidersHorizontal, Smartphone, Sparkles, Square, ThumbsUp, Timer, Tv, Type, UserRound, Users, Video, Volume1, Volume2, VolumeX, Wifi, WifiOff, X } from '@lucide/svelte';
   import { onMount, tick, untrack } from 'svelte';
 
   type Snapshot = {
@@ -159,7 +159,7 @@
   let searching = $state(false);
   let submitted = $state('');
   let searchError = $state('');
-  type View = 'home' | 'explore' | 'recap' | 'search' | 'music-library' | 'now' | 'account' | 'artist';
+  type View = 'home' | 'explore' | 'video' | 'recap' | 'search' | 'music-library' | 'now' | 'account' | 'artist';
   let view = $state<View>('home');
   let artistStack = $state<{ id?: string; name: string; videoId?: string; returnView: View }[]>([]);
   const activeArtist = $derived(artistStack[artistStack.length - 1] ?? null);
@@ -4228,6 +4228,7 @@
     <nav>
       <button aria-current={view === 'home' ? 'page' : undefined} onclick={goHome}><House size={20}/><span>{t('首页')}</span></button>
       <button aria-current={view === 'explore' ? 'page' : undefined} onclick={() => (view = 'explore')}><Compass size={20}/><span>{t('探索与榜单')}</span></button>
+      <button aria-current={view === 'video' ? 'page' : undefined} onclick={() => (view = 'video')}><Tv size={20}/><span>{t('视频模式')}</span></button>
       <button aria-current={view === 'search' ? 'page' : undefined} onclick={openSearch}><Search size={20}/><span>{t('搜索')}</span></button>
       <button aria-current={view === 'music-library' ? 'page' : undefined} onclick={() => openLibrary('playlists')}><Library size={20}/><span>{t('音乐库')}</span></button>
       <button aria-current={view === 'recap' ? 'page' : undefined} onclick={() => (view = 'recap')}><BarChart3 size={20}/><span>{t('听歌统计')}</span></button>
@@ -4583,6 +4584,19 @@
             onplay={playOnline}
             onopenartist={openArtistPage}
             onopencollection={item => { goHome(); homeComponent?.openCollection(item); }}
+          />
+          {/await}
+        {:else if view === 'video'}
+          {#await import('./VideoModeView.svelte') then { default: VideoModeView }}
+          <VideoModeView
+            translate={t}
+            onBackToMusic={goHome}
+            onVideoPlay={() => { if (playback.playing) void control({ type: 'pause' }); }}
+            onToast={showToast}
+            onOpenInMusic={song => {
+              view = 'now';
+              void playOnline(song);
+            }}
           />
           {/await}
         {:else if view === 'recap'}

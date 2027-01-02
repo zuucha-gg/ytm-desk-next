@@ -37,6 +37,7 @@ mod update_verify;
 mod single_instance;
 mod spectrum;
 mod sponsorblock;
+mod video_mode;
 mod windows_media;
 
 use playback::{Command, Playback, Snapshot};
@@ -235,6 +236,8 @@ pub fn run() {
                 discovery::browse_shelves,
                 discovery::browse_explore_section,
                 discovery::track_best_part,
+                video_mode::video_feed,
+                video_mode::video_details,
                 discovery::discover_cards,
                 discovery::discover_artist,
                 discovery::browse_section_more,
