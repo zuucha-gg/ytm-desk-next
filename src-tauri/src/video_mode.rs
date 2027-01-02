@@ -1,8 +1,137 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+
+struct ProxyEntry {
+    url: String,
+    ua: String,
+    mime: String,
+}
+
+struct VideoProxy {
+    port: u16,
+    entries: Mutex<HashMap<String, ProxyEntry>>,
+}
+
+fn video_proxy() -> Option<&'static VideoProxy> {
+    static PROXY: OnceLock<Option<VideoProxy>> = OnceLock::new();
+    PROXY
+        .get_or_init(|| {
+            let server = tiny_http::Server::http("127.0.0.1:0").ok()?;
+            let port = server.server_addr().to_ip()?.port();
+            let proxy = VideoProxy {
+                port,
+                entries: Mutex::new(HashMap::new()),
+            };
+            std::thread::spawn(move || {
+                for req in server.incoming_requests() {
+                    std::thread::spawn(move || handle_proxy_request(req));
+                }
+            });
+            Some(proxy)
+        })
+        .as_ref()
+}
+
+fn register_proxied_stream(url: String, ua: String, mime: String) -> String {
+    let Some(proxy) = video_proxy() else {
+        return url;
+    };
+    let token = format!("{:016x}", fastrand::u64(..));
+    if let Ok(mut guard) = proxy.entries.lock() {
+        if guard.len() > 96 {
+            guard.clear();
+        }
+        guard.insert(token.clone(), ProxyEntry { url, ua, mime });
+    }
+    format!("http://127.0.0.1:{}/v/{token}", proxy.port)
+}
+
+fn handle_proxy_request(req: tiny_http::Request) {
+    let path = req.url().to_owned();
+    let token = path.strip_prefix("/v/").unwrap_or("").split('?').next().unwrap_or("");
+    let entry = video_proxy().and_then(|p| {
+        p.entries.lock().ok().and_then(|g| {
+            g.get(token).map(|e| ProxyEntry {
+                url: e.url.clone(),
+                ua: e.ua.clone(),
+                mime: e.mime.clone(),
+            })
+        })
+    });
+    let Some(entry) = entry else {
+        let _ = req.respond(tiny_http::Response::empty(404));
+        return;
+    };
+    let range_hdr = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Range"))
+        .map(|h| h.value.as_str().to_owned());
+
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .http_status_as_error(false);
+    if let Some(proxy_url) = crate::settings_tools::current_proxy() {
+        if let Ok(p) = ureq::Proxy::new(&proxy_url) {
+            builder = builder.proxy(Some(p));
+        }
+    }
+    let http_agent = builder.build().new_agent();
+    let mut up = http_agent.get(&entry.url).header("User-Agent", &entry.ua);
+    if let Some(ref r) = range_hdr {
+        up = up.header("Range", r);
+    }
+    let Ok(resp) = up.call() else {
+        let _ = req.respond(tiny_http::Response::empty(502));
+        return;
+    };
+    let status = resp.status().as_u16();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| entry.mime.split(';').next().unwrap_or("video/mp4").to_owned());
+    let content_length = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+    let content_range = resp
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    let mut headers = Vec::new();
+    if let Ok(h) = tiny_http::Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes()) {
+        headers.push(h);
+    }
+    if let Ok(h) = tiny_http::Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]) {
+        headers.push(h);
+    }
+    if let Ok(h) = tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]) {
+        headers.push(h);
+    }
+    if let Some(cr) = content_range {
+        if let Ok(h) = tiny_http::Header::from_bytes(&b"Content-Range"[..], cr.as_bytes()) {
+            headers.push(h);
+        }
+    }
+    let reader = resp.into_body().into_reader();
+    let out = tiny_http::Response::new(
+        tiny_http::StatusCode(status),
+        headers,
+        reader,
+        content_length,
+        None,
+    );
+    let _ = req.respond(out);
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -309,9 +438,14 @@ fn resolve_player_streams(video_id: &str) -> (String, String, String, String, f6
                     .map(str::to_owned)
                     .unwrap_or_else(|| if height > 0 { format!("{height}p") } else { "SD".to_owned() });
                 if !streams.iter().any(|s| s.label == label) {
+                    let proxied = register_proxied_stream(
+                        url.to_owned(),
+                        ua.to_owned(),
+                        mime.clone(),
+                    );
                     streams.push(VideoStream {
                         label,
-                        url: url.to_owned(),
+                        url: proxied,
                         mime,
                         height,
                     });
