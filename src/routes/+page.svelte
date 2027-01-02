@@ -4589,7 +4589,7 @@
         {:else if view === 'video'}
           {#await import('./VideoModeView.svelte') then { default: VideoModeView }}
           <VideoModeView
-            {accountSignedIn}
+            accountSignedIn={accountSignedIn || Boolean(accountProfile.name || accountProfile.avatar || sidebarPlaylists.length)}
             {guestMode}
             translate={t}
             onBackToMusic={goHome}

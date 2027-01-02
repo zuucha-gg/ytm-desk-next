@@ -85,7 +85,7 @@
   const canUseAccountFeed = $derived(accountSignedIn && !guestMode);
 
   const categories = $derived<{ id: Category; label: string }[]>([
-    ...(canUseAccountFeed
+    ...(!guestMode
       ? [
           { id: 'for_you' as Category, label: '为你推荐' },
           { id: 'subscriptions' as Category, label: '我的订阅' },
@@ -295,7 +295,7 @@
   });
 
   onMount(() => {
-    const initial: Category = canUseAccountFeed ? 'for_you' : 'mv';
+    const initial: Category = !guestMode ? 'for_you' : 'mv';
     category = initial;
     void loadFeed(initial);
   });

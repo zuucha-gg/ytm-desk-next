@@ -53,10 +53,14 @@ pub struct VideoDetails {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(12)))
-        .build()
-        .new_agent()
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(12)));
+    if let Some(proxy_url) = crate::settings_tools::current_proxy() {
+        if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
+            builder = builder.proxy(Some(proxy));
+        }
+    }
+    builder.build().new_agent()
 }
 
 fn text_of(v: &Value) -> String {
@@ -91,7 +95,7 @@ fn best_thumb(v: &Value, video_id: &str) -> String {
 fn visit_videos(node: &Value, out: &mut Vec<VideoItem>, seen: &mut HashSet<String>) {
     match node {
         Value::Object(map) => {
-            for key in ["videoRenderer", "compactVideoRenderer"] {
+            for key in ["videoRenderer", "gridVideoRenderer", "compactVideoRenderer"] {
                 if let Some(v) = map.get(key) {
                     if let Some(id) = v["videoId"].as_str() {
                         if id.len() == 11 && seen.insert(id.to_owned()) {
@@ -127,6 +131,61 @@ fn visit_videos(node: &Value, out: &mut Vec<VideoItem>, seen: &mut HashSet<Strin
                                     thumbnail,
                                 });
                             }
+                        }
+                    }
+                }
+            }
+            if let Some(lockup) = map.get("lockupViewModel") {
+                if let Some(id) = lockup["contentId"].as_str() {
+                    if id.len() == 11 && seen.insert(id.to_owned()) {
+                        let title = lockup["metadata"]["lockupMetadataViewModel"]["title"]["content"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_owned();
+                        if !title.is_empty() {
+                            let rows = lockup["metadata"]["lockupMetadataViewModel"]["metadata"]["contentMetadataViewModel"]["metadataRows"]
+                                .as_array();
+                            let channel = rows
+                                .and_then(|r| r.first())
+                                .and_then(|r| r["metadataParts"].as_array())
+                                .and_then(|p| p.first())
+                                .and_then(|p| p["text"]["content"].as_str())
+                                .unwrap_or_default()
+                                .trim()
+                                .to_owned();
+                            let views = rows
+                                .and_then(|r| r.get(1))
+                                .and_then(|r| r["metadataParts"].as_array())
+                                .and_then(|p| p.first())
+                                .and_then(|p| p["text"]["content"].as_str())
+                                .unwrap_or_default()
+                                .trim()
+                                .to_owned();
+                            let published = rows
+                                .and_then(|r| r.get(1))
+                                .and_then(|r| r["metadataParts"].as_array())
+                                .and_then(|p| p.get(1))
+                                .and_then(|p| p["text"]["content"].as_str())
+                                .unwrap_or_default()
+                                .trim()
+                                .to_owned();
+                            let thumbnail = lockup["contentImage"]["thumbnailViewModel"]["image"]["sources"]
+                                .as_array()
+                                .and_then(|s| s.last())
+                                .and_then(|s| s["url"].as_str())
+                                .filter(|u| u.starts_with("http"))
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+                            out.push(VideoItem {
+                                id: id.to_owned(),
+                                title,
+                                channel,
+                                views,
+                                published,
+                                duration: String::new(),
+                                thumbnail,
+                            });
                         }
                     }
                 }
@@ -312,6 +371,46 @@ fn parse_sponsor_segments(j: &Value) -> Vec<SponsorSegment> {
         .collect()
 }
 
+fn fetch_account_feed_direct(app: &AppHandle, tab: Option<&str>) -> Option<Vec<VideoItem>> {
+    let (cookie, auth) = crate::discovery::youtube_auth_headers(app)?;
+    let browse_id = match tab {
+        Some("subscriptions") => "FEsubscriptions",
+        _ => "FEwhat_to_watch",
+    };
+    let body = json!({
+        "browseId": browse_id,
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250101.00.00",
+                "hl": "zh-CN",
+                "gl": "US"
+            }
+        }
+    });
+    let resp = agent()
+        .post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
+        .header("Content-Type", "application/json")
+        .header("Origin", "https://www.youtube.com")
+        .header("Referer", "https://www.youtube.com/")
+        .header("X-Origin", "https://www.youtube.com")
+        .header("X-Goog-AuthUser", "0")
+        .header("Cookie", &cookie)
+        .header("Authorization", &auth)
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        .send_json(&body)
+        .ok()?;
+    let j = resp.into_body().read_json::<Value>().ok()?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    visit_videos(&j, &mut out, &mut seen);
+    out.truncate(48);
+    if out.is_empty() { None } else { Some(out) }
+}
+
 #[tauri::command]
 pub async fn video_account_feed(
     app: AppHandle,
@@ -323,6 +422,18 @@ pub async fn video_account_feed(
         .get_or_init(|| tauri::async_runtime::Mutex::new(()))
         .lock()
         .await;
+
+    // Fast path: direct authenticated InnerTube WEB browse using the signed-in session cookies + SAPISIDHASH
+    let app_direct = app.clone();
+    let tab_direct = tab.clone();
+    if let Ok(Some(items)) = tauri::async_runtime::spawn_blocking(move || {
+        fetch_account_feed_direct(&app_direct, tab_direct.as_deref())
+    })
+    .await
+    {
+        return Ok(items);
+    }
+
     let directory = app
         .path()
         .app_local_data_dir()
@@ -379,10 +490,9 @@ pub async fn video_account_feed(
     let win = builder.build().map_err(|e| e.to_string())?;
     let script = r#"(() => {
       try {
-        const loggedIn = window.ytcfg?.get?.('LOGGED_IN') === true;
-        if (!loggedIn && document.readyState === 'complete') {
-          const hasAvatar = Boolean(document.querySelector('#avatar-btn img, ytd-topbar-menu-button-renderer img#img'));
-          if (!hasAvatar) return JSON.stringify({ loggedIn: false, items: [] });
+        const loggedIn = window.ytcfg?.get?.('LOGGED_IN') === true || Boolean(document.querySelector('#avatar-btn img, ytd-topbar-menu-button-renderer img#img'));
+        if (!loggedIn) {
+          return JSON.stringify({ loggedIn: false, waiting: true, items: [] });
         }
         const out = [];
         const seen = new Set();
@@ -471,11 +581,6 @@ pub async fn video_account_feed(
                 {
                     if let Ok(raw) = rx.recv_timeout(Duration::from_secs(2)) {
                         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                            let logged_in = val["loggedIn"].as_bool().unwrap_or(false);
-                            if !logged_in && val.get("err").is_none() {
-                                let _ = win.close();
-                                return Ok(vec![]);
-                            }
                             if let Ok(items) = serde_json::from_value::<Vec<VideoItem>>(val["items"].clone()) {
                                 if !items.is_empty() {
                                     let _ = win.close();

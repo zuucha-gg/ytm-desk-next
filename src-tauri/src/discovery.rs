@@ -226,12 +226,11 @@ fn fetch_ytm_session_meta(cookie: &str) -> YtmSessionMeta {
     meta
 }
 
-fn build_sapisid_auth(c: &YtmCookies) -> Option<(String, String)> {
+fn build_sapisid_auth_for_origin(c: &YtmCookies, origin: &str) -> Option<(String, String)> {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs();
-    let origin = "https://music.youtube.com";
     let mut parts = Vec::new();
     if let Some(sid) = c.sapisid.as_deref().or(c.sapisid_3p.as_deref()) {
         let h = sha1_hex(format!("{ts} {sid} {origin}").as_bytes());
@@ -249,6 +248,10 @@ fn build_sapisid_auth(c: &YtmCookies) -> Option<(String, String)> {
         return None;
     }
     Some((c.cookie.clone(), parts.join(" ")))
+}
+
+fn build_sapisid_auth(c: &YtmCookies) -> Option<(String, String)> {
+    build_sapisid_auth_for_origin(c, "https://music.youtube.com")
 }
 
 fn extract_cookies_from_window(win: &tauri::WebviewWindow) -> Option<YtmCookies> {
@@ -434,6 +437,33 @@ fn ytm_auth_session(app: &tauri::AppHandle, with_meta: bool) -> Option<(String, 
 
 pub(crate) fn ytm_auth_headers(app: &tauri::AppHandle) -> Option<(String, String)> {
     ytm_auth_session(app, false).map(|(c, a, _)| (c, a))
+}
+
+pub(crate) fn youtube_auth_headers(app: &tauri::AppHandle) -> Option<(String, String)> {
+    let (cookie, _) = ytm_auth_headers(app)?;
+    let mut sapisid = None;
+    let mut sapisid_1p = None;
+    let mut sapisid_3p = None;
+    for part in cookie.split(';') {
+        let Some((k, v)) = part.trim().split_once('=') else { continue };
+        let k = k.trim();
+        let v = v.trim();
+        if v.is_empty() { continue; }
+        match k {
+            "SAPISID" => sapisid = Some(v.to_owned()),
+            "__Secure-1PAPISID" => sapisid_1p = Some(v.to_owned()),
+            "__Secure-3PAPISID" => sapisid_3p = Some(v.to_owned()),
+            _ => {}
+        }
+    }
+    let parsed = YtmCookies {
+        cookie,
+        sapisid,
+        sapisid_1p,
+        sapisid_3p,
+        meta: YtmSessionMeta::default(),
+    };
+    build_sapisid_auth_for_origin(&parsed, "https://www.youtube.com")
 }
 
 fn request_ytm_authed_strict(
