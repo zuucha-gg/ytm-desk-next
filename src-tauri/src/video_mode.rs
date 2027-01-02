@@ -164,6 +164,14 @@ pub struct SponsorSegment {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct VideoCaption {
+    pub label: String,
+    pub lang: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VideoDetails {
     pub id: String,
     pub title: String,
@@ -173,6 +181,7 @@ pub struct VideoDetails {
     pub duration_sec: f64,
     pub thumbnail: String,
     pub streams: Vec<VideoStream>,
+    pub captions: Vec<VideoCaption>,
     pub hls_url: Option<String>,
     pub fallback_embed_url: String,
     pub likes: Option<u64>,
@@ -361,7 +370,18 @@ fn innertube_web_post(endpoint: &str, mut body: Value) -> Result<Value, String> 
         .map_err(|e| format!("解析 YouTube 视频响应失败: {e}"))
 }
 
-fn resolve_player_streams(video_id: &str) -> (String, String, String, String, f64, Vec<VideoStream>, Option<String>) {
+fn resolve_player_streams(
+    video_id: &str,
+) -> (
+    String,
+    String,
+    String,
+    String,
+    f64,
+    Vec<VideoStream>,
+    Vec<VideoCaption>,
+    Option<String>,
+) {
     let clients = [
         (
             "ANDROID_VR",
@@ -381,6 +401,7 @@ fn resolve_player_streams(video_id: &str) -> (String, String, String, String, f6
     let mut description = String::new();
     let mut duration_sec = 0.0_f64;
     let mut streams: Vec<VideoStream> = Vec::new();
+    let mut captions: Vec<VideoCaption> = Vec::new();
     let mut hls_url: Option<String> = None;
 
     for (name, version, ua) in clients {
@@ -424,6 +445,33 @@ fn resolve_player_streams(video_id: &str) -> (String, String, String, String, f6
                 .and_then(|s| s.parse::<f64>().ok())
                 .unwrap_or(0.0);
         }
+        if captions.is_empty() {
+            if let Some(tracks) = j["captions"]["playerCaptionsTracklistRenderer"]["captionTracks"].as_array() {
+                for tr in tracks.iter().take(12) {
+                    let Some(base_url) = tr["baseUrl"].as_str() else { continue };
+                    let lang = tr["languageCode"].as_str().unwrap_or("und").to_owned();
+                    let label = {
+                        let t = text_of(&tr["name"]);
+                        if t.is_empty() { lang.clone() } else { t }
+                    };
+                    let vtt_url = if base_url.contains("fmt=") {
+                        base_url.to_owned()
+                    } else if base_url.contains('?') {
+                        format!("{base_url}&fmt=vtt")
+                    } else {
+                        format!("{base_url}?fmt=vtt")
+                    };
+                    let proxied = register_proxied_stream(
+                        vtt_url,
+                        ua.to_owned(),
+                        "text/vtt; charset=utf-8".to_owned(),
+                    );
+                    if !captions.iter().any(|c| c.lang == lang && c.label == label) {
+                        captions.push(VideoCaption { label, lang, url: proxied });
+                    }
+                }
+            }
+        }
         let sd = &j["streamingData"];
         if hls_url.is_none() {
             hls_url = sd["hlsManifestUrl"].as_str().map(str::to_owned);
@@ -457,7 +505,7 @@ fn resolve_player_streams(video_id: &str) -> (String, String, String, String, f6
         }
     }
     streams.sort_by(|a, b| b.height.cmp(&a.height));
-    (title, channel, views, description, duration_sec, streams, hls_url)
+    (title, channel, views, description, duration_sec, streams, captions, hls_url)
 }
 
 fn fetch_ryd_votes(video_id: &str) -> (Option<u64>, Option<u64>) {
@@ -746,6 +794,7 @@ pub async fn video_feed(category: String, query: Option<String>) -> Result<Vec<V
             "anime" => "anime opening mv 4k".to_owned(),
             "gaming" => "game soundtrack official trailer".to_owned(),
             "tech" => "tech review 4k".to_owned(),
+            "shorts" => "#shorts music viral".to_owned(),
             _ => "trending music video official".to_owned(),
         });
     tauri::async_runtime::spawn_blocking(move || {
@@ -767,7 +816,7 @@ pub async fn video_details(video_id: String) -> Result<VideoDetails, String> {
         return Err("无效的视频编号".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let (title, channel, views, description, duration_sec, streams, hls_url) =
+        let (title, channel, views, description, duration_sec, streams, captions, hls_url) =
             resolve_player_streams(&vid);
         let (likes, dislikes) = fetch_ryd_votes(&vid);
         let sponsor_segments = fetch_sponsorblock_segments(&vid);
@@ -787,6 +836,7 @@ pub async fn video_details(video_id: String) -> Result<VideoDetails, String> {
             duration_sec,
             thumbnail: format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"),
             streams,
+            captions,
             hls_url,
             fallback_embed_url: format!("https://www.youtube-nocookie.com/embed/{vid}?autoplay=1&rel=0"),
             likes,
