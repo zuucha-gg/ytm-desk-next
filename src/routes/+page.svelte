@@ -4589,6 +4589,8 @@
         {:else if view === 'video'}
           {#await import('./VideoModeView.svelte') then { default: VideoModeView }}
           <VideoModeView
+            {accountSignedIn}
+            {guestMode}
             translate={t}
             onBackToMusic={goHome}
             onVideoPlay={() => { if (playback.playing) void control({ type: 'pause' }); }}

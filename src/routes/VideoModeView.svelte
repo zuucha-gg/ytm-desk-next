@@ -62,12 +62,16 @@
   type MusicSong = { id: string; title: string; detail: string; cover: string };
 
   let {
+    accountSignedIn = false,
+    guestMode = false,
     translate: t = (s: string) => s,
     onBackToMusic,
     onOpenInMusic,
     onVideoPlay,
     onToast,
   }: {
+    accountSignedIn?: boolean;
+    guestMode?: boolean;
     translate?: Translate;
     onBackToMusic: () => void;
     onOpenInMusic: (song: MusicSong) => void;
@@ -76,9 +80,17 @@
   } = $props();
 
   const HISTORY_KEY = 'ytm-video-history-v1';
-  type Category = 'trending' | 'mv' | 'live' | 'anime' | 'gaming' | 'tech' | 'history';
+  type Category = 'for_you' | 'subscriptions' | 'mv' | 'trending' | 'live' | 'anime' | 'gaming' | 'tech' | 'history';
 
-  const categories: { id: Category; label: string }[] = [
+  const canUseAccountFeed = $derived(accountSignedIn && !guestMode);
+
+  const categories = $derived<{ id: Category; label: string }[]>([
+    ...(canUseAccountFeed
+      ? [
+          { id: 'for_you' as Category, label: '为你推荐' },
+          { id: 'subscriptions' as Category, label: '我的订阅' },
+        ]
+      : []),
     { id: 'mv', label: '推荐 MV' },
     { id: 'trending', label: '热门视频' },
     { id: 'live', label: 'Live 现场' },
@@ -86,9 +98,10 @@
     { id: 'gaming', label: '游戏音乐' },
     { id: 'tech', label: '科技 4K' },
     { id: 'history', label: '观看历史' },
-  ];
+  ]);
 
   let category = $state<Category>('mv');
+  let accountFeedActive = $state(false);
   let searchQuery = $state('');
   let feed = $state<VideoItem[]>([]);
   let watchHistory = $state<VideoItem[]>(loadHistory());
@@ -139,6 +152,7 @@
 
   async function loadFeed(targetCat: Category = category, customQuery?: string) {
     if (targetCat === 'history' && !customQuery) {
+      accountFeedActive = false;
       feed = watchHistory;
       feedError = '';
       return;
@@ -146,12 +160,32 @@
     loadingFeed = true;
     feedError = '';
     try {
+      if (!customQuery?.trim() && (targetCat === 'for_you' || targetCat === 'subscriptions')) {
+        const rows = await invoke<VideoItem[]>('video_account_feed', {
+          tab: targetCat === 'subscriptions' ? 'subscriptions' : 'home',
+        });
+        if (rows.length > 0) {
+          accountFeedActive = true;
+          feed = rows;
+          return;
+        }
+        accountFeedActive = false;
+        if (targetCat === 'for_you') {
+          category = 'mv';
+          feed = await invoke<VideoItem[]>('video_feed', { category: 'mv', query: null });
+          return;
+        }
+        feed = [];
+        return;
+      }
+      accountFeedActive = false;
       const rows = await invoke<VideoItem[]>('video_feed', {
         category: targetCat,
         query: customQuery?.trim() ? customQuery.trim() : null,
       });
       feed = rows;
     } catch (e) {
+      accountFeedActive = false;
       feedError = String(e);
     } finally {
       loadingFeed = false;
@@ -261,7 +295,9 @@
   });
 
   onMount(() => {
-    void loadFeed('mv');
+    const initial: Category = canUseAccountFeed ? 'for_you' : 'mv';
+    category = initial;
+    void loadFeed(initial);
   });
 </script>
 
@@ -463,12 +499,17 @@
     </div>
 
     {#if loadingFeed && !feed.length}
-      <p class="vm-status">{t('正在加载 YouTube 视频…')}</p>
+      <p class="vm-status">{t(category === 'for_you' || category === 'subscriptions' ? '正在读取你的 YouTube 账号推荐…' : '正在加载 YouTube 视频…')}</p>
     {:else if feedError}
       <p class="vm-status error">{feedError}</p>
     {:else if !feed.length}
-      <p class="vm-status">{t(category === 'history' ? '还没有视频观看历史。' : '暂无视频结果，试试搜索关键词。')}</p>
+      <p class="vm-status">{t(category === 'history' ? '还没有视频观看历史。' : category === 'subscriptions' ? '暂未读取到订阅频道视频，请确认已登录 YouTube 账号。' : '暂无视频结果，试试搜索关键词。')}</p>
     {:else}
+      {#if !canUseAccountFeed && category !== 'history' && !searchQuery}
+        <p class="vm-hint">{t('当前为公共推荐 · 登录 YouTube 账号（非游客模式）后可自动显示你的专属首页推荐与订阅。')}</p>
+      {:else if accountFeedActive}
+        <p class="vm-hint ok">{t(category === 'subscriptions' ? '已同步你的 YouTube 账号订阅流' : '已同步你的 YouTube 账号个性化推荐')}</p>
+      {/if}
       <div class="vm-grid">
         {#each feed as item (item.id)}
           <button class="vm-card" onclick={() => void openVideo(item)}>
@@ -852,6 +893,14 @@
     color: var(--muted);
     font-size: 14px;
     padding: 18px 4px;
+  }
+  .vm-hint {
+    margin: -4px 0 2px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .vm-hint.ok {
+    color: var(--accent);
   }
   .vm-status.error,
   .vm-error {

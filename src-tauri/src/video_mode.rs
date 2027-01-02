@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -309,6 +310,190 @@ fn parse_sponsor_segments(j: &Value) -> Vec<SponsorSegment> {
             })
         })
         .collect()
+}
+
+#[tauri::command]
+pub async fn video_account_feed(
+    app: AppHandle,
+    tab: Option<String>,
+) -> Result<Vec<VideoItem>, String> {
+    static VIDEO_ACCOUNT_LOCK: std::sync::OnceLock<tauri::async_runtime::Mutex<()>> =
+        std::sync::OnceLock::new();
+    let _lock = VIDEO_ACCOUNT_LOCK
+        .get_or_init(|| tauri::async_runtime::Mutex::new(()))
+        .lock()
+        .await;
+    let directory = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("music-account");
+    if !directory.exists() {
+        return Ok(vec![]);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let probe_app = app.clone();
+        let signed_in = tauri::async_runtime::spawn_blocking(move || {
+            crate::discovery::shared_store_has_session(&probe_app)
+        })
+        .await
+        .unwrap_or(false);
+        if !signed_in {
+            return Ok(vec![]);
+        }
+    }
+    let url_str = match tab.as_deref() {
+        Some("subscriptions") => "https://www.youtube.com/feed/subscriptions",
+        _ => "https://www.youtube.com/",
+    };
+    let label = "video-account-feed";
+    if let Some(existing) = app.get_webview_window(label) {
+        let _ = existing.close();
+        let _ = tauri::async_runtime::spawn_blocking(|| {
+            std::thread::sleep(Duration::from_millis(120));
+        })
+        .await;
+    }
+    let mut builder = WebviewWindowBuilder::new(
+        &app,
+        label,
+        WebviewUrl::External(url_str.parse().unwrap()),
+    )
+    .visible(false)
+    .focused(false)
+    .data_directory(directory)
+    .on_navigation(|u| {
+        u.scheme() == "https"
+            && u.host_str().is_some_and(|h| {
+                h == "youtube.com"
+                    || h.ends_with(".youtube.com")
+                    || h == "google.com"
+                    || h.ends_with(".google.com")
+            })
+    });
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder = builder.user_agent(crate::COMPAT_WEBVIEW_UA);
+    }
+    let win = builder.build().map_err(|e| e.to_string())?;
+    let script = r#"(() => {
+      try {
+        const loggedIn = window.ytcfg?.get?.('LOGGED_IN') === true;
+        if (!loggedIn && document.readyState === 'complete') {
+          const hasAvatar = Boolean(document.querySelector('#avatar-btn img, ytd-topbar-menu-button-renderer img#img'));
+          if (!hasAvatar) return JSON.stringify({ loggedIn: false, items: [] });
+        }
+        const out = [];
+        const seen = new Set();
+        const pushItem = (id, title, channel, views, published, duration, thumb) => {
+          if (!id || id.length !== 11 || seen.has(id) || !title) return;
+          seen.add(id);
+          out.push({
+            id,
+            title: title.trim(),
+            channel: (channel || '').trim(),
+            views: (views || '').trim(),
+            published: (published || '').trim(),
+            duration: (duration || '').trim(),
+            thumbnail: thumb && /^https?:\/\//i.test(thumb) ? thumb : ('https://i.ytimg.com/vi/' + id + '/hqdefault.jpg')
+          });
+        };
+        const textOf = (v) => {
+          if (!v) return '';
+          if (typeof v === 'string') return v;
+          if (typeof v.simpleText === 'string') return v.simpleText;
+          if (Array.isArray(v.runs)) return v.runs.map(r => r.text || '').join('');
+          return '';
+        };
+        const walk = (node) => {
+          if (!node || typeof node !== 'object' || out.length >= 48) return;
+          if (Array.isArray(node)) { for (const c of node) walk(c); return; }
+          const vr = node.videoRenderer || node.gridVideoRenderer || node.compactVideoRenderer;
+          if (vr && typeof vr.videoId === 'string') {
+            const thumbs = vr.thumbnail?.thumbnails;
+            const thumb = Array.isArray(thumbs) && thumbs.length ? thumbs[thumbs.length - 1].url : '';
+            pushItem(
+              vr.videoId,
+              textOf(vr.title),
+              textOf(vr.ownerText) || textOf(vr.longBylineText) || textOf(vr.shortBylineText),
+              textOf(vr.shortViewCountText) || textOf(vr.viewCountText),
+              textOf(vr.publishedTimeText),
+              textOf(vr.lengthText),
+              thumb
+            );
+          }
+          const lockup = node.lockupViewModel;
+          if (lockup && typeof lockup.contentId === 'string' && lockup.contentId.length === 11) {
+            const title = lockup.metadata?.lockupMetadataViewModel?.title?.content || '';
+            const rows = lockup.metadata?.lockupMetadataViewModel?.metadata?.contentMetadataViewModel?.metadataRows || [];
+            const channel = rows[0]?.metadataParts?.[0]?.text?.content || '';
+            const views = rows[1]?.metadataParts?.[0]?.text?.content || '';
+            const published = rows[1]?.metadataParts?.[1]?.text?.content || '';
+            const srcs = lockup.contentImage?.thumbnailViewModel?.image?.sources || [];
+            const thumb = srcs.length ? srcs[srcs.length - 1].url : '';
+            pushItem(lockup.contentId, title, channel, views, published, '', thumb);
+          }
+          for (const k of Object.keys(node)) walk(node[k]);
+        };
+        if (window.ytInitialData) walk(window.ytInitialData);
+        if (out.length < 8) {
+          document.querySelectorAll('ytd-rich-item-renderer, ytd-grid-video-renderer, ytd-video-renderer').forEach(el => {
+            if (out.length >= 48) return;
+            const a = el.querySelector('a#video-title-link, a#video-title, a[href*="/watch?v="]');
+            const href = a?.getAttribute('href') || '';
+            const m = href.match(/[?&]v=([\w-]{11})/);
+            if (!m) return;
+            const title = (a?.getAttribute('title') || a?.textContent || '').trim();
+            const ch = (el.querySelector('ytd-channel-name a, #channel-name a, #text.ytd-channel-name')?.textContent || '').trim();
+            const meta = Array.from(el.querySelectorAll('#metadata-line span')).map(s => (s.textContent || '').trim()).filter(Boolean);
+            const dur = (el.querySelector('ytd-thumbnail-overlay-time-status-renderer, badge-shape')?.textContent || '').trim();
+            const img = el.querySelector('img')?.getAttribute('src') || '';
+            pushItem(m[1], title, ch, meta[0] || '', meta[1] || '', dur, img);
+          });
+        }
+        return JSON.stringify({ loggedIn: true, items: out });
+      } catch (e) {
+        return JSON.stringify({ loggedIn: false, items: [], err: String(e) });
+      }
+    })()"#;
+
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(14);
+        while Instant::now() < deadline {
+            if win.url().ok().is_some_and(|u| u.host_str() == Some("www.youtube.com")) {
+                let (tx, rx) = std::sync::mpsc::channel();
+                if win
+                    .eval_with_callback(script, move |raw| {
+                        let _ = tx.send(raw);
+                    })
+                    .is_ok()
+                {
+                    if let Ok(raw) = rx.recv_timeout(Duration::from_secs(2)) {
+                        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                            let logged_in = val["loggedIn"].as_bool().unwrap_or(false);
+                            if !logged_in && val.get("err").is_none() {
+                                let _ = win.close();
+                                return Ok(vec![]);
+                            }
+                            if let Ok(items) = serde_json::from_value::<Vec<VideoItem>>(val["items"].clone()) {
+                                if !items.is_empty() {
+                                    let _ = win.close();
+                                    return Ok(items);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(450));
+        }
+        let _ = win.close();
+        Ok(vec![])
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    res
 }
 
 #[tauri::command]

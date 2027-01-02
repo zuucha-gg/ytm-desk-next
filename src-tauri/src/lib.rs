@@ -237,6 +237,7 @@ pub fn run() {
                 discovery::browse_explore_section,
                 discovery::track_best_part,
                 video_mode::video_feed,
+                video_mode::video_account_feed,
                 video_mode::video_details,
                 discovery::discover_cards,
                 discovery::discover_artist,
